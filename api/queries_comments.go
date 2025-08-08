@@ -27,7 +27,7 @@ func (cs Comments) CurrentUserComments() []Comment {
 
 type Comment struct {
 	ID                  string         `json:"id"`
-	Author              Author         `json:"author"`
+	Author              CommentAuthor  `json:"author"`
 	AuthorAssociation   string         `json:"authorAssociation"`
 	Body                string         `json:"body"`
 	CreatedAt           time.Time      `json:"createdAt"`
@@ -42,6 +42,10 @@ type Comment struct {
 type CommentCreateInput struct {
 	Body      string
 	SubjectId string
+}
+
+type CommentDeleteInput struct {
+	CommentId string
 }
 
 type CommentUpdateInput struct {
@@ -97,6 +101,27 @@ func CommentUpdate(client *Client, repoHost string, params CommentUpdateInput) (
 	}
 
 	return mutation.UpdateIssueComment.IssueComment.URL, nil
+}
+
+func CommentDelete(client *Client, repoHost string, params CommentDeleteInput) error {
+	var mutation struct {
+		DeleteIssueComment struct {
+			ClientMutationID string
+		} `graphql:"deleteIssueComment(input: $input)"`
+	}
+
+	variables := map[string]interface{}{
+		"input": githubv4.DeleteIssueCommentInput{
+			ID: githubv4.ID(params.CommentId),
+		},
+	}
+
+	err := client.Mutate(repoHost, "CommentDelete", &mutation, variables)
+	if err != nil {
+		return err
+	}
+
+	return nil
 }
 
 func (c Comment) Identifier() string {
