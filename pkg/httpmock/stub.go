@@ -9,21 +9,29 @@ import (
 	"os"
 	"regexp"
 	"strings"
+
+	"github.com/cli/go-gh/v2/pkg/api"
 )
 
 type Matcher func(req *http.Request) bool
 type Responder func(req *http.Request) (*http.Response, error)
 
 type Stub struct {
+	Stack     string
 	matched   bool
 	Matcher   Matcher
 	Responder Responder
+	exclude   bool
 }
 
 func MatchAny(*http.Request) bool {
 	return true
 }
 
+// REST returns a matcher to a request for the HTTP method and URL escaped path p.
+// For example, to match a GET request to `/api/v3/repos/octocat/hello-world/`
+// use REST("GET", "api/v3/repos/octocat/hello-world")
+// To match a GET request to `/user` use REST("GET", "user")
 func REST(method, p string) Matcher {
 	return func(req *http.Request) bool {
 		if !strings.EqualFold(req.Method, method) {
@@ -53,6 +61,33 @@ func GraphQL(q string) Matcher {
 	}
 }
 
+func GraphQLMutationMatcher(q string, cb func(map[string]any) bool) Matcher {
+	re := regexp.MustCompile(q)
+
+	return func(req *http.Request) bool {
+		if !strings.EqualFold(req.Method, "POST") {
+			return false
+		}
+		if req.URL.Path != "/graphql" && req.URL.Path != "/api/graphql" {
+			return false
+		}
+
+		var bodyData struct {
+			Query     string
+			Variables struct {
+				Input map[string]any
+			}
+		}
+		_ = decodeJSONBody(req, &bodyData)
+
+		if re.MatchString(bodyData.Query) {
+			return cb(bodyData.Variables.Input)
+		}
+
+		return false
+	}
+}
+
 func QueryMatcher(method string, path string, query url.Values) Matcher {
 	return func(req *http.Request) bool {
 		if !REST(method, path)(req) {
@@ -78,7 +113,7 @@ func readBody(req *http.Request) ([]byte, error) {
 	return io.ReadAll(r)
 }
 
-func decodeJSONBody(req *http.Request, dest interface{}) error {
+func decodeJSONBody(req *http.Request, dest any) error {
 	b, err := readBody(req)
 	if err != nil {
 		return err
@@ -89,6 +124,21 @@ func decodeJSONBody(req *http.Request, dest interface{}) error {
 func StringResponse(body string) Responder {
 	return func(req *http.Request) (*http.Response, error) {
 		return httpResponse(200, req, bytes.NewBufferString(body)), nil
+	}
+}
+
+func BinaryResponse(body []byte) Responder {
+	return func(req *http.Request) (*http.Response, error) {
+		return httpResponse(200, req, bytes.NewBuffer(body)), nil
+	}
+}
+
+func WithHost(matcher Matcher, host string) Matcher {
+	return func(req *http.Request) bool {
+		if !strings.EqualFold(req.Host, host) {
+			return false
+		}
+		return matcher(req)
 	}
 }
 
@@ -109,11 +159,33 @@ func StatusStringResponse(status int, body string) Responder {
 	}
 }
 
-func JSONResponse(body interface{}) Responder {
+func JSONResponse(body any) Responder {
 	return func(req *http.Request) (*http.Response, error) {
 		b, _ := json.Marshal(body)
-		return httpResponse(200, req, bytes.NewBuffer(b)), nil
+		header := http.Header{
+			"Content-Type": []string{"application/json"},
+		}
+		return httpResponseWithHeader(200, req, bytes.NewBuffer(b), header), nil
 	}
+}
+
+// StatusJSONResponse turns the given argument into a JSON response.
+//
+// The argument is not meant to be a JSON string, unless it's intentional.
+func StatusJSONResponse(status int, body any) Responder {
+	return func(req *http.Request) (*http.Response, error) {
+		b, _ := json.Marshal(body)
+		header := http.Header{
+			"Content-Type": []string{"application/json"},
+		}
+		return httpResponseWithHeader(status, req, bytes.NewBuffer(b), header), nil
+	}
+}
+
+// JSONErrorResponse is a type-safe helper to avoid confusion around the
+// provided argument.
+func JSONErrorResponse(status int, err api.HTTPError) Responder {
+	return StatusJSONResponse(status, err)
 }
 
 func FileResponse(filename string) Responder {
@@ -126,22 +198,27 @@ func FileResponse(filename string) Responder {
 	}
 }
 
-func RESTPayload(responseStatus int, responseBody string, cb func(payload map[string]interface{})) Responder {
+func RESTPayload(responseStatus int, responseBody string, cb func(payload map[string]any)) Responder {
 	return func(req *http.Request) (*http.Response, error) {
-		bodyData := make(map[string]interface{})
+		bodyData := make(map[string]any)
 		err := decodeJSONBody(req, &bodyData)
 		if err != nil {
 			return nil, err
 		}
 		cb(bodyData)
-		return httpResponse(responseStatus, req, bytes.NewBufferString(responseBody)), nil
+
+		header := http.Header{
+			"Content-Type": []string{"application/json"},
+		}
+		return httpResponseWithHeader(responseStatus, req, bytes.NewBufferString(responseBody), header), nil
 	}
 }
-func GraphQLMutation(body string, cb func(map[string]interface{})) Responder {
+
+func GraphQLMutation(body string, cb func(map[string]any)) Responder {
 	return func(req *http.Request) (*http.Response, error) {
 		var bodyData struct {
 			Variables struct {
-				Input map[string]interface{}
+				Input map[string]any
 			}
 		}
 		err := decodeJSONBody(req, &bodyData)
@@ -154,11 +231,11 @@ func GraphQLMutation(body string, cb func(map[string]interface{})) Responder {
 	}
 }
 
-func GraphQLQuery(body string, cb func(string, map[string]interface{})) Responder {
+func GraphQLQuery(body string, cb func(string, map[string]any)) Responder {
 	return func(req *http.Request) (*http.Response, error) {
 		var bodyData struct {
 			Query     string
-			Variables map[string]interface{}
+			Variables map[string]any
 		}
 		err := decodeJSONBody(req, &bodyData)
 		if err != nil {
@@ -170,10 +247,17 @@ func GraphQLQuery(body string, cb func(string, map[string]interface{})) Responde
 	}
 }
 
+// ScopesResponder returns a response with a 200 status code and the given OAuth scopes.
 func ScopesResponder(scopes string) func(*http.Request) (*http.Response, error) {
+	//nolint:bodyclose
+	return StatusScopesResponder(http.StatusOK, scopes)
+}
+
+// StatusScopesResponder returns a response with the given status code and OAuth scopes.
+func StatusScopesResponder(status int, scopes string) func(*http.Request) (*http.Response, error) {
 	return func(req *http.Request) (*http.Response, error) {
 		return &http.Response{
-			StatusCode: 200,
+			StatusCode: status,
 			Request:    req,
 			Header: map[string][]string{
 				"X-Oauth-Scopes": {scopes},
@@ -184,10 +268,14 @@ func ScopesResponder(scopes string) func(*http.Request) (*http.Response, error) 
 }
 
 func httpResponse(status int, req *http.Request, body io.Reader) *http.Response {
+	return httpResponseWithHeader(status, req, body, http.Header{})
+}
+
+func httpResponseWithHeader(status int, req *http.Request, body io.Reader, header http.Header) *http.Response {
 	return &http.Response{
 		StatusCode: status,
 		Request:    req,
 		Body:       io.NopCloser(body),
-		Header:     http.Header{},
+		Header:     header,
 	}
 }

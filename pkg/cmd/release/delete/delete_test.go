@@ -7,7 +7,13 @@ import (
 	"testing"
 
 	"github.com/MakeNowJust/heredoc"
+	"github.com/cli/cli/v2/api"
+	"github.com/cli/cli/v2/git"
 	"github.com/cli/cli/v2/internal/ghrepo"
+	"github.com/cli/cli/v2/internal/prompter"
+	"github.com/cli/cli/v2/internal/run"
+	"github.com/cli/cli/v2/internal/safeurl"
+	"github.com/cli/cli/v2/pkg/cmd/release/shared"
 	"github.com/cli/cli/v2/pkg/cmdutil"
 	"github.com/cli/cli/v2/pkg/httpmock"
 	"github.com/cli/cli/v2/pkg/iostreams"
@@ -104,13 +110,32 @@ func Test_NewCmdDelete(t *testing.T) {
 
 func Test_deleteRun(t *testing.T) {
 	tests := []struct {
-		name       string
-		isTTY      bool
-		opts       DeleteOptions
-		wantErr    string
-		wantStdout string
-		wantStderr string
+		name          string
+		isTTY         bool
+		opts          DeleteOptions
+		prompterStubs func(*prompter.PrompterMock)
+		runStubs      func(*run.CommandStubber)
+		wantErr       string
+		wantStdout    string
+		wantStderr    string
 	}{
+		{
+			name:  "interactive confirm",
+			isTTY: true,
+			opts: DeleteOptions{
+				TagName: "v1.2.3",
+			},
+			wantStdout: "",
+			wantStderr: "✓ Deleted release v1.2.3\n! Note that the v1.2.3 git tag still remains in the repository\n",
+			prompterStubs: func(pm *prompter.PrompterMock) {
+				pm.ConfirmFunc = func(p string, d bool) (bool, error) {
+					if p == "Delete release v1.2.3 in OWNER/REPO?" {
+						return true, nil
+					}
+					return false, prompter.NoSuchPromptErr(p)
+				}
+			},
+		},
 		{
 			name:  "skipping confirmation",
 			isTTY: true,
@@ -144,6 +169,9 @@ func Test_deleteRun(t *testing.T) {
 				SkipConfirm: true,
 				CleanupTag:  true,
 			},
+			runStubs: func(rs *run.CommandStubber) {
+				rs.Register(`git tag -d v1.2.3`, 0, "")
+			},
 			wantStdout: ``,
 			wantStderr: heredoc.Doc(`
 				✓ Deleted release and tag v1.2.3
@@ -157,6 +185,9 @@ func Test_deleteRun(t *testing.T) {
 				SkipConfirm: false,
 				CleanupTag:  true,
 			},
+			runStubs: func(rs *run.CommandStubber) {
+				rs.Register(`git tag -d v1.2.3`, 0, "")
+			},
 			wantStdout: ``,
 			wantStderr: ``,
 		},
@@ -168,23 +199,36 @@ func Test_deleteRun(t *testing.T) {
 			ios.SetStdinTTY(tt.isTTY)
 			ios.SetStderrTTY(tt.isTTY)
 
+			pm := &prompter.PrompterMock{}
+			if tt.prompterStubs != nil {
+				tt.prompterStubs(pm)
+			}
+
 			fakeHTTP := &httpmock.Registry{}
-			fakeHTTP.Register(httpmock.REST("GET", "repos/OWNER/REPO/releases/tags/v1.2.3"), httpmock.StringResponse(`{
+			shared.StubFetchRelease(t, fakeHTTP, "OWNER", "REPO", tt.opts.TagName, `{
 				"tag_name": "v1.2.3",
 				"draft": false,
 				"url": "https://api.github.com/repos/OWNER/REPO/releases/23456"
-			}`))
+			}`)
 
 			fakeHTTP.Register(httpmock.REST("DELETE", "repos/OWNER/REPO/releases/23456"), httpmock.StatusStringResponse(204, ""))
-			fakeHTTP.Register(httpmock.REST("DELETE", "repos/OWNER/REPO/git/refs/tags/v1.2.3"), httpmock.StatusStringResponse(204, ""))
+			fakeHTTP.Register(httpmock.REST("DELETE", "repos/OWNER/REPO/git/refs/tags%2Fv1.2.3"), httpmock.StatusStringResponse(204, ""))
+
+			rs, teardown := run.Stub()
+			defer teardown(t)
+			if tt.runStubs != nil {
+				tt.runStubs(rs)
+			}
 
 			tt.opts.IO = ios
+			tt.opts.Prompter = pm
 			tt.opts.HttpClient = func() (*http.Client, error) {
 				return &http.Client{Transport: fakeHTTP}, nil
 			}
 			tt.opts.BaseRepo = func() (ghrepo.Interface, error) {
 				return ghrepo.FromFullName("OWNER/REPO")
 			}
+			tt.opts.GitClient = &git.Client{GitPath: "some/path/git"}
 
 			err := deleteRun(&tt.opts)
 			if tt.wantErr != "" {
@@ -198,4 +242,43 @@ func Test_deleteRun(t *testing.T) {
 			assert.Equal(t, tt.wantStderr, stderr.String())
 		})
 	}
+}
+
+func Test_deleteRelease_httpError(t *testing.T) {
+	reg := &httpmock.Registry{}
+	defer reg.Verify(t)
+	reg.Register(
+		func(req *http.Request) bool {
+			return req.Method == http.MethodDelete &&
+				req.URL.EscapedPath() == "/repos/OWNER/REPO/releases/23456" &&
+				req.URL.Host == "api.github.com"
+		},
+		httpmock.StatusStringResponse(404, `{"message":"Not Found"}`),
+	)
+
+	httpClient := &http.Client{Transport: reg}
+	err := deleteRelease(httpClient, "example.com", safeurl.NewImmutableSafeURL("https://api.github.com/repos/OWNER/REPO/releases/23456"))
+
+	var httpErr api.HTTPError
+	require.ErrorAs(t, err, &httpErr)
+	assert.Equal(t, http.StatusNotFound, httpErr.StatusCode)
+	assert.Contains(t, err.Error(), "HTTP 404")
+}
+
+func Test_deleteTag_httpError(t *testing.T) {
+	reg := &httpmock.Registry{}
+	defer reg.Verify(t)
+	reg.Register(
+		httpmock.REST("DELETE", "repos/OWNER/REPO/git/refs/tags%2Fv1.2.3"),
+		httpmock.StatusStringResponse(404, `{"message":"Not Found"}`),
+	)
+
+	httpClient := &http.Client{Transport: reg}
+	baseRepo, _ := ghrepo.FromFullName("OWNER/REPO")
+	err := deleteTag(httpClient, baseRepo, "v1.2.3")
+
+	var httpErr api.HTTPError
+	require.ErrorAs(t, err, &httpErr)
+	assert.Equal(t, http.StatusNotFound, httpErr.StatusCode)
+	assert.Contains(t, err.Error(), "HTTP 404")
 }

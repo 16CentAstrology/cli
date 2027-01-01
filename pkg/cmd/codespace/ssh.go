@@ -7,8 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
-	"net"
 	"os"
 	"os/exec"
 	"path"
@@ -20,9 +18,9 @@ import (
 	"github.com/MakeNowJust/heredoc"
 	"github.com/cli/cli/v2/internal/codespaces"
 	"github.com/cli/cli/v2/internal/codespaces/api"
-	"github.com/cli/cli/v2/internal/config"
+	"github.com/cli/cli/v2/internal/codespaces/portforwarder"
+	"github.com/cli/cli/v2/internal/codespaces/rpc"
 	"github.com/cli/cli/v2/pkg/cmdutil"
-	"github.com/cli/cli/v2/pkg/liveshare"
 	"github.com/cli/cli/v2/pkg/ssh"
 	"github.com/cli/safeexec"
 	"github.com/spf13/cobra"
@@ -37,14 +35,15 @@ const automaticPrivateKeyName = "codespaces.auto"
 var errKeyFileNotFound = errors.New("SSH key file does not exist")
 
 type sshOptions struct {
-	codespace  string
-	profile    string
-	serverPort int
-	debug      bool
-	debugFile  string
-	stdio      bool
-	config     bool
-	scpArgs    []string // scp arguments, for 'cs cp' (nil for 'cs ssh')
+	selector         *CodespaceSelector
+	profile          string
+	serverPort       int
+	printConnDetails bool
+	debug            bool
+	debugFile        string
+	stdio            bool
+	config           bool
+	scpArgs          []string // scp arguments, for 'cs cp' (nil for 'cs ssh')
 }
 
 func newSSHCmd(app *App) *cobra.Command {
@@ -53,33 +52,39 @@ func newSSHCmd(app *App) *cobra.Command {
 	sshCmd := &cobra.Command{
 		Use:   "ssh [<flags>...] [-- <ssh-flags>...] [<command>]",
 		Short: "SSH into a codespace",
-		Long: heredoc.Doc(`
-			The 'ssh' command is used to SSH into a codespace. In its simplest form, you can
-			run 'gh cs ssh', select a codespace interactively, and connect.
-			
-			By default, the 'ssh' command will create a public/private ssh key pair to  
-			authenticate with the codespace inside the ~/.ssh directory.
+		Long: heredoc.Docf(`
+			The %[1]sssh%[1]s command is used to SSH into a codespace. In its simplest form, you can
+			run %[1]sgh cs ssh%[1]s, select a codespace interactively, and connect.
 
-			The 'ssh' command also supports deeper integration with OpenSSH using a '--config'
+			The %[1]sssh%[1]s command will automatically create a public/private ssh key pair in the
+			%[1]s~/.ssh%[1]s directory if you do not have an existing valid key pair. When selecting the
+			key pair to use, the preferred order is:
+
+			1. Key specified by %[1]s-i%[1]s in %[1]s<ssh-flags>%[1]s
+			2. Automatic key, if it already exists
+			3. First valid key pair in ssh config (according to %[1]sssh -G%[1]s)
+			4. Automatic key, newly created
+
+			The %[1]sssh%[1]s command also supports deeper integration with OpenSSH using a %[1]s--config%[1]s
 			option that generates per-codespace ssh configuration in OpenSSH format.
-			Including this configuration in your ~/.ssh/config improves the user experience
-			of tools that integrate with OpenSSH, such as bash/zsh completion of ssh hostnames,
-			remote path completion for scp/rsync/sshfs, git ssh remotes, and so on.
+			Including this configuration in your %[1]s~/.ssh/config%[1]s improves the user experience
+			of tools that integrate with OpenSSH, such as Bash/Zsh completion of ssh hostnames,
+			remote path completion for %[1]sscp/rsync/sshfs%[1]s, %[1]sgit%[1]s ssh remotes, and so on.
 
 			Once that is set up (see the second example below), you can ssh to codespaces as
-			if they were ordinary remote hosts (using 'ssh', not 'gh cs ssh').
+			if they were ordinary remote hosts (using %[1]sssh%[1]s, not %[1]sgh cs ssh%[1]s).
 
 			Note that the codespace you are connecting to must have an SSH server pre-installed.
 			If the docker image being used for the codespace does not have an SSH server,
-			install it in your Dockerfile or, for codespaces that use Debian-based images,
-			you can add the following to your devcontainer.json:
+			install it in your %[1]sDockerfile%[1]s or, for codespaces that use Debian-based images,
+			you can add the following to your %[1]sdevcontainer.json%[1]s:
 
-			"features": {
-				"ghcr.io/devcontainers/features/sshd:1": {
-					"version": "latest"
+				"features": {
+					"ghcr.io/devcontainers/features/sshd:1": {
+						"version": "latest"
+					}
 				}
-			}
-		`),
+		`, "`"),
 		Example: heredoc.Doc(`
 			$ gh codespace ssh
 
@@ -88,7 +93,7 @@ func newSSHCmd(app *App) *cobra.Command {
 		`),
 		PreRunE: func(c *cobra.Command, args []string) error {
 			if opts.stdio {
-				if opts.codespace == "" {
+				if opts.selector.codespaceName == "" {
 					return errors.New("`--stdio` requires explicit `--codespace`")
 				}
 				if opts.config {
@@ -112,6 +117,9 @@ func newSSHCmd(app *App) *cobra.Command {
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if cmd.Flag("server-port").Changed {
+				opts.printConnDetails = true
+			}
 			if opts.config {
 				return app.printOpenSSHConfig(cmd.Context(), opts)
 			} else {
@@ -123,7 +131,7 @@ func newSSHCmd(app *App) *cobra.Command {
 
 	sshCmd.Flags().StringVarP(&opts.profile, "profile", "", "", "Name of the SSH profile to use")
 	sshCmd.Flags().IntVarP(&opts.serverPort, "server-port", "", 0, "SSH server port number (0 => pick unused)")
-	sshCmd.Flags().StringVarP(&opts.codespace, "codespace", "c", "", "Name of the codespace")
+	opts.selector = AddCodespaceSelector(sshCmd, app.apiClient)
 	sshCmd.Flags().BoolVarP(&opts.debug, "debug", "d", false, "Log debug data to a file")
 	sshCmd.Flags().StringVarP(&opts.debugFile, "debug-file", "", "", "Path of the file log to")
 	sshCmd.Flags().BoolVarP(&opts.config, "config", "", false, "Write OpenSSH configuration to stdout")
@@ -133,6 +141,24 @@ func newSSHCmd(app *App) *cobra.Command {
 	}
 
 	return sshCmd
+}
+
+type combinedReadWriteHalfCloser struct {
+	io.ReadCloser
+	io.WriteCloser
+}
+
+func (crwc *combinedReadWriteHalfCloser) Close() error {
+	werr := crwc.WriteCloser.Close()
+	rerr := crwc.ReadCloser.Close()
+	if werr != nil {
+		return werr
+	}
+	return rerr
+}
+
+func (crwc *combinedReadWriteHalfCloser) CloseWrite() error {
+	return crwc.WriteCloser.Close()
 }
 
 // SSH opens an ssh session or runs an ssh command in a codespace.
@@ -147,7 +173,7 @@ func (a *App) SSH(ctx context.Context, sshArgs []string, opts sshOptions) (err e
 	}
 
 	sshContext := ssh.Context{}
-	startSSHOptions := liveshare.StartSSHServerOptions{}
+	startSSHOptions := rpc.StartSSHServerOptions{}
 
 	keyPair, shouldAddArg, err := selectSSHKeys(ctx, sshContext, args, opts)
 	if err != nil {
@@ -161,43 +187,76 @@ func (a *App) SSH(ctx context.Context, sshArgs []string, opts sshOptions) (err e
 		args = append([]string{"-i", keyPair.PrivateKeyPath}, args...)
 	}
 
-	codespace, err := getOrChooseCodespace(ctx, a.apiClient, opts.codespace)
+	codespace, err := opts.selector.Select(ctx)
 	if err != nil {
 		return err
 	}
 
-	session, err := startLiveShareSession(ctx, codespace, a, opts.debug, opts.debugFile)
+	codespaceConnection, err := codespaces.GetCodespaceConnection(ctx, a, a.apiClient, codespace)
 	if err != nil {
-		return err
+		return fmt.Errorf("error connecting to codespace: %w", err)
 	}
-	defer safeClose(session, &err)
 
-	a.StartProgressIndicatorWithLabel("Fetching SSH Details")
-	remoteSSHServerPort, sshUser, err := session.StartSSHServerWithOptions(ctx, startSSHOptions)
-	a.StopProgressIndicator()
+	fwd, err := portforwarder.NewPortForwarder(ctx, codespaceConnection)
+	if err != nil {
+		return fmt.Errorf("failed to create port forwarder: %w", err)
+	}
+	defer safeClose(fwd, &err)
+
+	var (
+		invoker             rpc.Invoker
+		remoteSSHServerPort int
+		sshUser             string
+	)
+	err = a.RunWithProgress("Fetching SSH Details", func() (err error) {
+		invoker, err = rpc.CreateInvoker(ctx, fwd)
+		if err != nil {
+			return
+		}
+
+		remoteSSHServerPort, sshUser, err = invoker.StartSSHServerWithOptions(ctx, startSSHOptions)
+		return
+	})
+	if invoker != nil {
+		defer safeClose(invoker, &err)
+	}
 	if err != nil {
 		return fmt.Errorf("error getting ssh server details: %w", err)
 	}
 
 	if opts.stdio {
-		fwd := liveshare.NewPortForwarder(session, "sshd", remoteSSHServerPort, true)
-		stdio := newReadWriteCloser(os.Stdin, os.Stdout)
-		err := fwd.Forward(ctx, stdio) // always non-nil
+		stdio := &combinedReadWriteHalfCloser{os.Stdin, os.Stdout}
+		opts := portforwarder.ForwardPortOpts{
+			Port:      remoteSSHServerPort,
+			Internal:  true,
+			KeepAlive: true,
+		}
+
+		// Forward the port
+		err = fwd.ForwardPort(ctx, opts)
+		if err != nil {
+			return fmt.Errorf("failed to forward port: %w", err)
+		}
+
+		// Connect to the forwarded port
+		err = fwd.ConnectToForwardedPort(ctx, stdio, opts)
+		if err != nil {
+			return fmt.Errorf("failed to connect to forwarded port: %w", err)
+		}
+
 		return fmt.Errorf("tunnel closed: %w", err)
 	}
 
 	localSSHServerPort := opts.serverPort
-	usingCustomPort := localSSHServerPort != 0 // suppress log of command line in Shell
 
 	// Ensure local port is listening before client (Shell) connects.
 	// Unless the user specifies a server port, localSSHServerPort is 0
 	// and thus the client will pick a random port.
-	listen, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", localSSHServerPort))
+	listen, localSSHServerPort, err := codespaces.ListenTCP(localSSHServerPort, false)
 	if err != nil {
 		return err
 	}
 	defer listen.Close()
-	localSSHServerPort = listen.Addr().(*net.TCPAddr).Port
 
 	connectDestination := opts.profile
 	if connectDestination == "" {
@@ -206,20 +265,38 @@ func (a *App) SSH(ctx context.Context, sshArgs []string, opts sshOptions) (err e
 
 	tunnelClosed := make(chan error, 1)
 	go func() {
-		fwd := liveshare.NewPortForwarder(session, "sshd", remoteSSHServerPort, true)
-		tunnelClosed <- fwd.ForwardToListener(ctx, listen) // always non-nil
+		opts := portforwarder.ForwardPortOpts{
+			Port:      remoteSSHServerPort,
+			Internal:  true,
+			KeepAlive: true,
+		}
+		tunnelClosed <- fwd.ForwardPortToListener(ctx, opts, listen)
 	}()
 
 	shellClosed := make(chan error, 1)
 	go func() {
-		var err error
 		if opts.scpArgs != nil {
 			// args is the correct variable to use here, we just use scpArgs as the check for which command to run
-			err = codespaces.Copy(ctx, args, localSSHServerPort, connectDestination)
+			shellClosed <- codespaces.Copy(ctx, args, localSSHServerPort, connectDestination)
 		} else {
-			err = codespaces.Shell(ctx, a.errLogger, args, localSSHServerPort, connectDestination, usingCustomPort)
+			// Parse the ssh args to determine if the user specified a command
+			args, command, err := codespaces.ParseSSHArgs(args)
+			if err != nil {
+				shellClosed <- err
+				return
+			}
+
+			// If the user specified a command, we need to keep the shell alive
+			// since it will be non-interactive and the codespace might shut down
+			// before the command finishes
+			if command != nil {
+				invoker.KeepAlive()
+			}
+
+			shellClosed <- codespaces.Shell(
+				ctx, a.errLogger, args, command, localSSHServerPort, connectDestination, opts.printConnDetails,
+			)
 		}
-		shellClosed <- err
 	}()
 
 	select {
@@ -250,7 +327,7 @@ func selectSSHKeys(
 	opts sshOptions,
 ) (*ssh.KeyPair, bool, error) {
 	customConfigPath := ""
-	for i := 0; i < len(args); i += 1 {
+	for i := range args {
 		arg := args[i]
 
 		if arg == "-i" {
@@ -258,10 +335,20 @@ func selectSSHKeys(
 				return nil, false, errors.New("missing value to -i argument")
 			}
 
+			privateKeyPath := args[i+1]
+
+			// The --config setup will set the automatic key with -i, but it might not actually be created, so we need to ensure that here
+			if automaticPrivateKeyPath, _ := automaticPrivateKeyPath(sshContext); automaticPrivateKeyPath == privateKeyPath {
+				_, err := generateAutomaticSSHKeys(sshContext)
+				if err != nil {
+					return nil, false, fmt.Errorf("generating automatic keypair: %w", err)
+				}
+			}
+
 			// User manually specified an identity file so just trust it is correct
 			return &ssh.KeyPair{
-				PrivateKeyPath: args[i+1],
-				PublicKeyPath:  args[i+1] + ".pub",
+				PrivateKeyPath: privateKeyPath,
+				PublicKeyPath:  privateKeyPath + ".pub",
 			}, false, nil
 		}
 
@@ -411,8 +498,8 @@ func firstConfiguredKeyPair(
 		return nil, fmt.Errorf("could not load ssh configuration: %w", err)
 	}
 
-	configLines := strings.Split(string(configBytes), "\n")
-	for _, line := range configLines {
+	configLines := strings.SplitSeq(string(configBytes), "\n")
+	for line := range configLines {
 		line = strings.TrimSpace(line)
 
 		if strings.HasPrefix(line, "identityfile ") {
@@ -467,13 +554,14 @@ func (a *App) printOpenSSHConfig(ctx context.Context, opts sshOptions) (err erro
 	defer cancel()
 
 	var csList []*api.Codespace
-	if opts.codespace == "" {
-		a.StartProgressIndicatorWithLabel("Fetching codespaces")
-		csList, err = a.apiClient.ListCodespaces(ctx, api.ListCodespacesOptions{})
-		a.StopProgressIndicator()
+	if opts.selector.codespaceName == "" {
+		err = a.RunWithProgress("Fetching codespaces", func() (err error) {
+			csList, err = a.apiClient.ListCodespaces(ctx, api.ListCodespacesOptions{})
+			return
+		})
 	} else {
 		var codespace *api.Codespace
-		codespace, err = getOrChooseCodespace(ctx, a.apiClient, opts.codespace)
+		codespace, err = opts.selector.Select(ctx)
 		csList = []*api.Codespace{codespace}
 	}
 	if err != nil {
@@ -490,34 +578,50 @@ func (a *App) printOpenSSHConfig(ctx context.Context, opts sshOptions) (err erro
 	var wg sync.WaitGroup
 	var status error
 	for _, cs := range csList {
-		if cs.State != "Available" && opts.codespace == "" {
+		if cs.State != "Available" && opts.selector.codespaceName == "" {
 			fmt.Fprintf(os.Stderr, "skipping unavailable codespace %s: %s\n", cs.Name, cs.State)
 			status = cmdutil.SilentError
 			continue
 		}
 
-		cs := cs
 		wg.Add(1)
-		go func() {
+		go func(cs *api.Codespace) {
 			result := sshResult{}
 			defer wg.Done()
 
-			session, err := codespaces.ConnectToLiveshare(ctx, a, noopLogger(), a.apiClient, cs)
+			codespaceConnection, err := codespaces.GetCodespaceConnection(ctx, a, a.apiClient, cs)
 			if err != nil {
 				result.err = fmt.Errorf("error connecting to codespace: %w", err)
-			} else {
-				defer safeClose(session, &err)
-
-				_, result.user, err = session.StartSSHServer(ctx)
-				if err != nil {
-					result.err = fmt.Errorf("error getting ssh server details: %w", err)
-				} else {
-					result.codespace = cs
-				}
+				sshUsers <- result
+				return
 			}
 
+			fwd, err := portforwarder.NewPortForwarder(ctx, codespaceConnection)
+			if err != nil {
+				result.err = fmt.Errorf("failed to create port forwarder: %w", err)
+				sshUsers <- result
+				return
+			}
+			defer safeClose(fwd, &err)
+
+			invoker, err := rpc.CreateInvoker(ctx, fwd)
+			if err != nil {
+				result.err = fmt.Errorf("error connecting to codespace: %w", err)
+				sshUsers <- result
+				return
+			}
+			defer safeClose(invoker, &err)
+
+			_, result.user, err = invoker.StartSSHServer(ctx)
+			if err != nil {
+				result.err = fmt.Errorf("error getting ssh server details: %w", err)
+				sshUsers <- result
+				return
+			}
+
+			result.codespace = cs
 			sshUsers <- result
-		}()
+		}(cs)
 	}
 
 	go func() {
@@ -540,7 +644,8 @@ func (a *App) printOpenSSHConfig(ctx context.Context, opts sshOptions) (err erro
 		return fmt.Errorf("error formatting template: %w", err)
 	}
 
-	automaticIdentityFilePath, err := automaticPrivateKeyPath()
+	sshContext := ssh.Context{}
+	automaticIdentityFilePath, err := automaticPrivateKeyPath(sshContext)
 	if err != nil {
 		return fmt.Errorf("error finding .ssh directory: %w", err)
 	}
@@ -587,8 +692,8 @@ func (a *App) printOpenSSHConfig(ctx context.Context, opts sshOptions) (err erro
 	return status
 }
 
-func automaticPrivateKeyPath() (string, error) {
-	sshDir, err := config.HomeDirPath(".ssh")
+func automaticPrivateKeyPath(sshContext ssh.Context) (string, error) {
+	sshDir, err := sshContext.SshDir()
 	if err != nil {
 		return "", err
 	}
@@ -609,7 +714,7 @@ func newCpCmd(app *App) *cobra.Command {
 		Use:   "cp [-e] [-r] [-- [<scp flags>...]] <sources>... <dest>",
 		Short: "Copy files between local and remote file systems",
 		Long: heredoc.Docf(`
-			The cp command copies files between the local and remote file systems.
+			The %[1]scp%[1]s command copies files between the local and remote file systems.
 
 			As with the UNIX %[1]scp%[1]s command, the first argument specifies the source and the last
 			specifies the destination; additional sources may be specified after the first,
@@ -617,7 +722,7 @@ func newCpCmd(app *App) *cobra.Command {
 
 			The %[1]s--recursive%[1]s flag is required if any source is a directory.
 
-			A "remote:" prefix on any file name argument indicates that it refers to
+			A %[1]sremote:%[1]s prefix on any file name argument indicates that it refers to
 			the file system of the remote (Codespace) machine. It is resolved relative
 			to the home directory of the remote user.
 
@@ -626,9 +731,26 @@ func newCpCmd(app *App) *cobra.Command {
 			be evaluated on the remote machine, subject to expansion of tildes, braces, globs,
 			environment variables, and backticks. For security, do not use this flag with arguments
 			provided by untrusted users; see <https://lwn.net/Articles/835962/> for discussion.
-			
-			By default, the 'cp' command will create a public/private ssh key pair to authenticate with 
-			the codespace inside the ~/.ssh directory.
+
+			Additional %[1]sscp%[1]s flags may be passed after %[1]s--%[1]s. %[1]sgh%[1]s cannot reliably validate %[1]sscp%[1]s
+			or %[1]sssh%[1]s flags beyond ensuring that they do not conflict with existing local files or
+			directories. %[1]sgh%[1]s does its best to ensure that %[1]sscp%[1]s interprets the flags you pass as
+			flags, and returns an error if any argument starting with %[1]s-%[1]s matches an existing
+			local file or directory.
+
+			Because %[1]sscp%[1]s and %[1]sssh%[1]s interpret arguments starting with %[1]s-%[1]s as options (some of which
+			can alter SSH configuration or execute local commands), do not pass untrusted arguments
+			after %[1]s--%[1]s: any argument starting with %[1]s-%[1]s that does not match a local file is passed
+			through to %[1]sscp%[1]s unvalidated. Without %[1]s--%[1]s, unprefixed shell globs such as %[1]s*%[1]s can also
+			match %[1]sgh codespace cp%[1]s flags (such as %[1]s-e%[1]s) when a directory contains files whose
+			names start with %[1]s-%[1]s. Prefix local paths and globs with %[1]s./%[1]s (for example, %[1]s./*%[1]s or
+			%[1]s./-file%[1]s) so they are always treated as local paths rather than flags. If you need
+			to pass an %[1]sscp%[1]s flag that conflicts with a local file, generate an SSH config with
+			%[1]sgh codespace ssh --config%[1]s and run
+			%[1]sscp -F <config> [<scp-flags>...] -- <sources>... <dest>%[1]s directly.
+
+			By default, the %[1]scp%[1]s command will create a public/private ssh key pair to authenticate with
+			the codespace inside the %[1]s~/.ssh directory%[1]s.
 		`, "`"),
 		Example: heredoc.Doc(`
 			$ gh codespace cp -e README.md 'remote:/workspaces/$RepositoryName/'
@@ -645,7 +767,7 @@ func newCpCmd(app *App) *cobra.Command {
 	// We don't expose all sshOptions.
 	cpCmd.Flags().BoolVarP(&opts.recursive, "recursive", "r", false, "Recursively copy directories")
 	cpCmd.Flags().BoolVarP(&opts.expand, "expand", "e", false, "Expand remote file names on remote shell")
-	cpCmd.Flags().StringVarP(&opts.codespace, "codespace", "c", "", "Name of the codespace")
+	opts.selector = AddCodespaceSelector(cpCmd, app.apiClient)
 	cpCmd.Flags().StringVarP(&opts.profile, "profile", "p", "", "Name of the SSH profile to use")
 	return cpCmd
 }
@@ -653,16 +775,27 @@ func newCpCmd(app *App) *cobra.Command {
 // Copy copies files between the local and remote file systems.
 // The mechanics are similar to 'ssh' but using 'scp'.
 func (a *App) Copy(ctx context.Context, args []string, opts cpOptions) error {
-	if len(args) < 2 {
-		return fmt.Errorf("cp requires source and destination arguments")
+	scpArgs, err := prepareSCPArgs(args, opts.recursive, opts.expand)
+	if err != nil {
+		return err
 	}
-	if opts.recursive {
-		opts.scpArgs = append(opts.scpArgs, "-r")
+	opts.scpArgs = scpArgs
+	return a.SSH(ctx, nil, opts.sshOptions)
+}
+
+func prepareSCPArgs(args []string, recursive, expand bool) ([]string, error) {
+	if len(args) < 2 {
+		return nil, fmt.Errorf("cp requires source and destination arguments")
+	}
+
+	var scpArgs []string
+	if recursive {
+		scpArgs = append(scpArgs, "-r")
 	}
 
 	hasRemote := false
 	for _, arg := range args {
-		if rest := strings.TrimPrefix(arg, "remote:"); rest != arg {
+		if rest, ok := strings.CutPrefix(arg, "remote:"); ok {
 			hasRemote = true
 			// scp treats each filename argument as a shell expression,
 			// subjecting it to expansion of environment variables, braces,
@@ -670,82 +803,42 @@ func (a *App) Copy(ctx context.Context, args []string, opts cpOptions) error {
 			// security risk (see https://lwn.net/Articles/835962/), we
 			// disable them by shell-escaping the argument unless the user
 			// provided the -e flag.
-			if !opts.expand {
-				arg = `remote:'` + strings.Replace(rest, `'`, `'\''`, -1) + `'`
+			if !expand {
+				arg = `remote:'` + strings.ReplaceAll(rest, `'`, `'\''`) + `'`
 			}
-
+		} else if strings.HasPrefix(arg, "-") {
+			// Any dash-prefixed argument that matches an existing local path is
+			// ambiguous between a local file (for example from shell glob expansion)
+			// and an scp/ssh flag. Reject it before selectSSHKeys or scp runs.
+			if _, err := os.Lstat(arg); err == nil {
+				return nil, dashArgConflictError(arg)
+			}
 		} else if !filepath.IsAbs(arg) {
 			// scp treats a colon in the first path segment as a host identifier.
 			// Escape it by prepending "./".
 			// TODO(adonovan): test on Windows, including with a c:\\foo path.
 			const sep = string(os.PathSeparator)
-			first := strings.Split(filepath.ToSlash(arg), sep)[0]
+			first, _, _ := strings.Cut(filepath.ToSlash(arg), sep)
 			if strings.Contains(first, ":") {
 				arg = "." + sep + arg
 			}
 		}
-		opts.scpArgs = append(opts.scpArgs, arg)
+		scpArgs = append(scpArgs, arg)
 	}
 	if !hasRemote {
-		return cmdutil.FlagErrorf("at least one argument must have a 'remote:' prefix")
+		return nil, cmdutil.FlagErrorf("at least one argument must have a 'remote:' prefix")
 	}
-	return a.SSH(ctx, nil, opts.sshOptions)
+	return scpArgs, nil
 }
 
-// fileLogger is a wrapper around an log.Logger configured to write
-// to a file. It exports two additional methods to get the log file name
-// and close the file handle when the operation is finished.
-type fileLogger struct {
-	*log.Logger
+func dashArgConflictError(arg string) error {
+	return errors.New(strings.TrimSuffix(heredoc.Docf(`
+		argument %q starts with '-' and matches an existing local file or directory, so it cannot be safely distinguished from an scp flag
 
-	f *os.File
-}
+		To copy local files whose names start with '-', prefix them with './' (for example, './*' or './-file').
 
-// newFileLogger creates a new fileLogger. It returns an error if the file
-// cannot be created. The file is created on the specified path, if the path
-// is empty it is created in the temporary directory.
-func newFileLogger(file string) (fl *fileLogger, err error) {
-	var f *os.File
-	if file == "" {
-		f, err = os.CreateTemp("", "")
-		if err != nil {
-			return nil, fmt.Errorf("failed to create tmp file: %w", err)
-		}
-	} else {
-		f, err = os.Create(file)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	return &fileLogger{
-		Logger: log.New(f, "", log.LstdFlags),
-		f:      f,
-	}, nil
-}
-
-func (fl *fileLogger) Name() string {
-	return fl.f.Name()
-}
-
-func (fl *fileLogger) Close() error {
-	return fl.f.Close()
-}
-
-type combinedReadWriteCloser struct {
-	io.ReadCloser
-	io.WriteCloser
-}
-
-func newReadWriteCloser(reader io.ReadCloser, writer io.WriteCloser) io.ReadWriteCloser {
-	return &combinedReadWriteCloser{reader, writer}
-}
-
-func (crwc *combinedReadWriteCloser) Close() error {
-	werr := crwc.WriteCloser.Close()
-	rerr := crwc.ReadCloser.Close()
-	if werr != nil {
-		return werr
-	}
-	return rerr
+		To pass an scp flag that conflicts with a local file, generate an SSH config and run scp directly (using the Host name from the config instead of 'remote:'):
+		  gh codespace ssh --config > <config>
+		  scp -F <config> [<scp-flags>...] -- <sources>... <dest>
+	`, arg), "\n"))
 }

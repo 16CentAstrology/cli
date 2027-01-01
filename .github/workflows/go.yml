@@ -1,5 +1,10 @@
-name: Tests
-on: [push, pull_request]
+name: Unit and Integration Tests
+on:
+  push:
+    branches:
+      - trunk
+  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -13,27 +18,51 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     steps:
-      - name: Set up Go 1.18
-        uses: actions/setup-go@v3
-        with:
-          go-version: 1.18
-
       - name: Check out code
-        uses: actions/checkout@v3
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Restore Go modules cache
-        uses: actions/cache@v3
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
         with:
-          path: ~/go/pkg/mod
-          key: go-${{ runner.os }}-${{ hashFiles('go.mod') }}
-          restore-keys: |
-            go-${{ runner.os }}-
+          cache-key-prefix: go-race
 
       - name: Download dependencies
         run: go mod download
 
-      - name: Run tests
-        run: go test -race ./...
+      # -count=1 disables Go's test result cache so every test runs. The build
+      # cache above only exists to reuse compiled packages.
+      - name: Run unit and integration tests
+        run: go test -count=1 -race -tags=integration ./...
 
       - name: Build
         run: go build -v ./cmd/gh
+
+      - name: Build with debug overrides
+        if: matrix.os == 'ubuntu-latest'
+        run: go build -v -tags=ghdebug ./cmd/gh
+
+  integration-tests:
+    env:
+      GH_TOKEN: ${{ github.token }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
+        with:
+          cache-key-prefix: go
+
+      - name: Build executable
+        run: make
+
+      - name: Run attestation command set integration tests
+        shell: bash
+        run: |
+          ./test/integration/attestation-cmd/run-all-tests.sh "${{ matrix.os }}"

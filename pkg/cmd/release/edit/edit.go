@@ -1,6 +1,7 @@
 package edit
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 
@@ -25,6 +26,7 @@ type EditOptions struct {
 	Draft              *bool
 	Prerelease         *bool
 	IsLatest           *bool
+	VerifyTag          bool
 }
 
 func NewCmdEdit(f *cmdutil.Factory, runF func(*EditOptions) error) *cobra.Command {
@@ -41,10 +43,10 @@ func NewCmdEdit(f *cmdutil.Factory, runF func(*EditOptions) error) *cobra.Comman
 		Use:   "edit <tag>",
 		Short: "Edit a release",
 		Example: heredoc.Doc(`
-			Publish a release that was previously a draft
+			# Publish a release that was previously a draft
 			$ gh release edit v1.0 --draft=false
 
-			Update the release notes from the content of a file
+			# Update the release notes from the content of a file
 			$ gh release edit v1.0 --notes-file /path/to/release_notes.md
 		`),
 		Args: cobra.ExactArgs(1),
@@ -77,9 +79,12 @@ func NewCmdEdit(f *cmdutil.Factory, runF func(*EditOptions) error) *cobra.Comman
 	cmdutil.NilStringFlag(cmd, &opts.Body, "notes", "n", "Release notes")
 	cmdutil.NilStringFlag(cmd, &opts.Name, "title", "t", "Release title")
 	cmdutil.NilStringFlag(cmd, &opts.DiscussionCategory, "discussion-category", "", "Start a discussion in the specified category when publishing a draft")
-	cmd.Flags().StringVar(&opts.Target, "target", "", "Target `branch` or full commit SHA (default: main branch)")
+	cmd.Flags().StringVar(&opts.Target, "target", "", "Target `branch` or full commit SHA (default [main branch])")
 	cmd.Flags().StringVar(&opts.TagName, "tag", "", "The name of the tag")
 	cmd.Flags().StringVarP(&notesFile, "notes-file", "F", "", "Read release notes from `file` (use \"-\" to read from standard input)")
+	cmd.Flags().BoolVar(&opts.VerifyTag, "verify-tag", false, "Abort in case the git tag doesn't already exist in the remote repository")
+
+	_ = cmdutil.RegisterBranchCompletionFlags(f.GitClient, cmd, "target")
 
 	return cmd
 }
@@ -95,7 +100,7 @@ func editRun(tag string, opts *EditOptions) error {
 		return err
 	}
 
-	release, err := shared.FetchRelease(httpClient, baseRepo, tag)
+	release, err := shared.FetchRelease(context.Background(), httpClient, baseRepo, tag)
 	if err != nil {
 		return err
 	}
@@ -105,6 +110,17 @@ func editRun(tag string, opts *EditOptions) error {
 	// If we don't provide any tag name, the API will remove the current tag from the release
 	if _, ok := params["tag_name"]; !ok {
 		params["tag_name"] = release.TagName
+	}
+
+	if opts.VerifyTag && opts.TagName != "" {
+		remoteTagPresent, err := remoteTagExists(httpClient, baseRepo, opts.TagName)
+		if err != nil {
+			return err
+		}
+		if !remoteTagPresent {
+			return fmt.Errorf("tag %s doesn't exist in the repo %s, aborting due to --verify-tag flag",
+				opts.TagName, ghrepo.FullName(baseRepo))
+		}
 	}
 
 	editedRelease, err := editRelease(httpClient, baseRepo, release.DatabaseID, params)
@@ -117,8 +133,8 @@ func editRun(tag string, opts *EditOptions) error {
 	return nil
 }
 
-func getParams(opts *EditOptions) map[string]interface{} {
-	params := map[string]interface{}{}
+func getParams(opts *EditOptions) map[string]any {
+	params := map[string]any{}
 
 	if opts.Body != nil {
 		params["body"] = opts.Body

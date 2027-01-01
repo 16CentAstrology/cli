@@ -1,21 +1,21 @@
 package view
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
 	"strings"
-	"time"
 
-	"github.com/AlecAivazis/survey/v2"
-	"github.com/cli/cli/v2/internal/config"
+	"github.com/cli/cli/v2/internal/gh"
 	"github.com/cli/cli/v2/internal/ghinstance"
+	"github.com/cli/cli/v2/internal/prompter"
+	"github.com/cli/cli/v2/internal/safeurl"
 	"github.com/cli/cli/v2/internal/text"
 	"github.com/cli/cli/v2/pkg/cmd/gist/shared"
 	"github.com/cli/cli/v2/pkg/cmdutil"
 	"github.com/cli/cli/v2/pkg/iostreams"
 	"github.com/cli/cli/v2/pkg/markdown"
-	"github.com/cli/cli/v2/pkg/prompt"
 	"github.com/spf13/cobra"
 )
 
@@ -25,15 +25,18 @@ type browser interface {
 
 type ViewOptions struct {
 	IO         *iostreams.IOStreams
-	Config     func() (config.Config, error)
+	Config     func() (gh.Config, error)
 	HttpClient func() (*http.Client, error)
 	Browser    browser
+	Prompter   prompter.Prompter
 
 	Selector  string
 	Filename  string
 	Raw       bool
 	Web       bool
 	ListFiles bool
+
+	AllowEscapeSequences bool
 }
 
 func NewCmdView(f *cmdutil.Factory, runF func(*ViewOptions) error) *cobra.Command {
@@ -42,6 +45,7 @@ func NewCmdView(f *cmdutil.Factory, runF func(*ViewOptions) error) *cobra.Comman
 		Config:     f.Config,
 		HttpClient: f.HttpClient,
 		Browser:    f.Browser,
+		Prompter:   f.Prompter,
 	}
 
 	cmd := &cobra.Command{
@@ -69,12 +73,18 @@ func NewCmdView(f *cmdutil.Factory, runF func(*ViewOptions) error) *cobra.Comman
 	cmd.Flags().BoolVarP(&opts.Web, "web", "w", false, "Open gist in the browser")
 	cmd.Flags().BoolVar(&opts.ListFiles, "files", false, "List file names from the gist")
 	cmd.Flags().StringVarP(&opts.Filename, "filename", "f", "", "Display a single file from the gist")
+	cmd.Flags().BoolVar(&opts.AllowEscapeSequences, "allow-escape-sequences", false, "Allow printing terminal escape sequences")
 
 	return cmd
 }
 
 func viewRun(opts *ViewOptions) error {
 	gistID := opts.Selector
+
+	if opts.AllowEscapeSequences {
+		opts.IO.SetContentSanitization(false)
+	}
+
 	client, err := opts.HttpClient()
 	if err != nil {
 		return err
@@ -85,19 +95,24 @@ func viewRun(opts *ViewOptions) error {
 		return err
 	}
 
-	hostname, _ := cfg.DefaultHost()
+	hostname, _ := cfg.Authentication().DefaultHost()
 
 	cs := opts.IO.ColorScheme()
 	if gistID == "" {
-		gistID, err = promptGists(client, hostname, cs)
+		if !opts.IO.CanPrompt() {
+			return cmdutil.FlagErrorf("gist ID or URL required when not running interactively")
+		}
+
+		gist, err := shared.PromptGists(opts.Prompter, client, hostname, cs)
 		if err != nil {
 			return err
 		}
 
-		if gistID == "" {
+		if gist.ID == "" {
 			fmt.Fprintln(opts.IO.Out, "No gists found.")
 			return nil
 		}
+		gistID = gist.ID
 	}
 
 	if opts.Web {
@@ -131,16 +146,31 @@ func viewRun(opts *ViewOptions) error {
 	defer opts.IO.StopPager()
 
 	render := func(gf *shared.GistFile) error {
-		if shared.IsBinaryContents([]byte(gf.Content)) {
+		// Treat the file content as untrusted external bytes. The truncated
+		// path fetches the full content from the raw URL.
+		content := iostreams.NewUntrusted(gf.Content)
+		if gf.Truncated {
+			fullContent, err := shared.GetRawGistFile(client, hostname, safeurl.NewImmutableSafeURL(gf.RawURL))
+			if err != nil {
+				return err
+			}
+
+			content = fullContent
+		}
+
+		if shared.IsBinaryContents(content.RawBytes()) {
 			if len(gist.Files) == 1 || opts.Filename != "" {
 				return fmt.Errorf("error: file is binary")
 			}
-			_, err = fmt.Fprintln(opts.IO.Out, cs.Gray("(skipping rendering binary content)"))
+			_, err = fmt.Fprintln(opts.IO.Out, cs.Muted("(skipping rendering binary content)"))
 			return nil
 		}
 
 		if strings.Contains(gf.Type, "markdown") && !opts.Raw {
-			rendered, err := markdown.Render(gf.Content,
+			// Markdown rendering emits application-styled output to Out, so its
+			// input is sanitized here; --allow-escape-sequences applies to the
+			// raw dump below.
+			rendered, err := markdown.Render(content.String(),
 				markdown.WithTheme(opts.IO.TerminalTheme()),
 				markdown.WithWrap(opts.IO.TerminalWidth()))
 			if err != nil {
@@ -150,11 +180,22 @@ func viewRun(opts *ViewOptions) error {
 			return err
 		}
 
-		if _, err := fmt.Fprint(opts.IO.Out, gf.Content); err != nil {
+		// Raw dump. On a terminal, ContentOut renders escape sequences inert.
+		// When the output is piped, refuse content carrying escape sequences
+		// rather than silently rewriting the bytes; --allow-escape-sequences
+		// forces raw.
+		if !opts.AllowEscapeSequences && !opts.IO.IsStdoutTTY() {
+			if iostreams.ContainsEscapeSequence(content.RawBytes()) {
+				return errors.New("gist file contains terminal escape sequences; pass --allow-escape-sequences to view it anyway")
+			}
+			opts.IO.SetContentSanitization(false)
+		}
+		raw := content.Raw()
+		if _, err := fmt.Fprint(opts.IO.ContentOut, raw); err != nil {
 			return err
 		}
-		if !strings.HasSuffix(gf.Content, "\n") {
-			_, err := fmt.Fprint(opts.IO.Out, "\n")
+		if !strings.HasSuffix(raw, "\n") {
+			_, err := fmt.Fprint(opts.IO.ContentOut, "\n")
 			return err
 		}
 
@@ -192,7 +233,7 @@ func viewRun(opts *ViewOptions) error {
 
 	for i, fn := range filenames {
 		if showFilenames {
-			fmt.Fprintf(opts.IO.Out, "%s\n\n", cs.Gray(fn))
+			fmt.Fprintf(opts.IO.Out, "%s\n\n", cs.Muted(fn))
 		}
 		if err := render(gist.Files[fn]); err != nil {
 			return err
@@ -203,56 +244,4 @@ func viewRun(opts *ViewOptions) error {
 	}
 
 	return nil
-}
-
-func promptGists(client *http.Client, host string, cs *iostreams.ColorScheme) (gistID string, err error) {
-	gists, err := shared.ListGists(client, host, 10, "all")
-	if err != nil {
-		return "", err
-	}
-
-	if len(gists) == 0 {
-		return "", nil
-	}
-
-	var opts []string
-	var result int
-	var gistIDs = make([]string, len(gists))
-
-	for i, gist := range gists {
-		gistIDs[i] = gist.ID
-		description := ""
-		gistName := ""
-
-		if gist.Description != "" {
-			description = gist.Description
-		}
-
-		filenames := make([]string, 0, len(gist.Files))
-		for fn := range gist.Files {
-			filenames = append(filenames, fn)
-		}
-		sort.Strings(filenames)
-		gistName = filenames[0]
-
-		gistTime := text.FuzzyAgo(time.Now(), gist.UpdatedAt)
-		// TODO: support dynamic maxWidth
-		description = text.Truncate(100, text.RemoveExcessiveWhitespace(description))
-		opt := fmt.Sprintf("%s %s %s", cs.Bold(gistName), description, cs.Gray(gistTime))
-		opts = append(opts, opt)
-	}
-
-	questions := &survey.Select{
-		Message: "Select a gist",
-		Options: opts,
-	}
-
-	//nolint:staticcheck // SA1019: prompt.SurveyAskOne is deprecated: use Prompter
-	err = prompt.SurveyAskOne(questions, &result)
-
-	if err != nil {
-		return "", err
-	}
-
-	return gistIDs[result], nil
 }

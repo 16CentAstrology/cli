@@ -7,28 +7,30 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/MakeNowJust/heredoc"
 	"github.com/cli/cli/v2/internal/browser"
 	"github.com/cli/cli/v2/internal/config"
+	"github.com/cli/cli/v2/internal/gh"
 	"github.com/cli/cli/v2/internal/ghrepo"
 	"github.com/cli/cli/v2/internal/prompter"
 	"github.com/cli/cli/v2/pkg/cmdutil"
 	"github.com/cli/cli/v2/pkg/extensions"
 	"github.com/cli/cli/v2/pkg/httpmock"
 	"github.com/cli/cli/v2/pkg/iostreams"
-	"github.com/cli/cli/v2/pkg/search"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNewCmdExtension(t *testing.T) {
 	tempDir := t.TempDir()
-	oldWd, _ := os.Getwd()
-	assert.NoError(t, os.Chdir(tempDir))
-	t.Cleanup(func() { _ = os.Chdir(oldWd) })
+	localExtensionTempDir := filepath.Join(tempDir, "gh-hello")
+	require.NoError(t, os.MkdirAll(localExtensionTempDir, 0755))
+	t.Chdir(localExtensionTempDir)
 
 	tests := []struct {
 		name          string
@@ -74,7 +76,7 @@ func TestNewCmdExtension(t *testing.T) {
 				}
 				reg.Register(
 					httpmock.QueryMatcher("GET", "search/repositories", values),
-					httpmock.JSONResponse(searchResults()),
+					httpmock.JSONResponse(searchResults(4)),
 				)
 			},
 			isTTY:      true,
@@ -111,7 +113,7 @@ func TestNewCmdExtension(t *testing.T) {
 				}
 				reg.Register(
 					httpmock.QueryMatcher("GET", "search/repositories", values),
-					httpmock.JSONResponse(searchResults()),
+					httpmock.JSONResponse(searchResults(4)),
 				)
 			},
 			wantStdout: "installed\tvilmibm/gh-screensaver\tterminal animations\n\tcli/gh-cool\tit's just cool ok\n\tsamcoe/gh-triage\thelps with triage\ninstalled\tgithub/gh-gei\tsomething something enterprise\n",
@@ -145,9 +147,7 @@ func TestNewCmdExtension(t *testing.T) {
 					"per_page": []string{"30"},
 					"q":        []string{"screen topic:gh-extension"},
 				}
-				results := searchResults()
-				results.Total = 1
-				results.Items = []search.Repository{results.Items[0]}
+				results := searchResults(1)
 				reg.Register(
 					httpmock.QueryMatcher("GET", "search/repositories", values),
 					httpmock.JSONResponse(results),
@@ -175,9 +175,7 @@ func TestNewCmdExtension(t *testing.T) {
 					"per_page": []string{"1"},
 					"q":        []string{"topic:gh-extension"},
 				}
-				results := searchResults()
-				results.Total = 1
-				results.Items = []search.Repository{results.Items[0]}
+				results := searchResults(1)
 				reg.Register(
 					httpmock.QueryMatcher("GET", "search/repositories", values),
 					httpmock.JSONResponse(results),
@@ -203,9 +201,7 @@ func TestNewCmdExtension(t *testing.T) {
 					"per_page": []string{"30"},
 					"q":        []string{"license:GPLv3 topic:gh-extension user:jillvalentine"},
 				}
-				results := searchResults()
-				results.Total = 1
-				results.Items = []search.Repository{results.Items[0]}
+				results := searchResults(1)
 				reg.Register(
 					httpmock.QueryMatcher("GET", "search/repositories", values),
 					httpmock.JSONResponse(results),
@@ -246,7 +242,7 @@ func TestNewCmdExtension(t *testing.T) {
 			args: []string{"install", "owner/gh-existing-ext"},
 			managerStubs: func(em *extensions.ExtensionManagerMock) func(*testing.T) {
 				em.ListFunc = func() []extensions.Extension {
-					e := &Extension{path: "owner2/gh-existing-ext"}
+					e := &Extension{path: "owner2/gh-existing-ext", owner: "owner2"}
 					return []extensions.Extension{e}
 				}
 				return func(t *testing.T) {
@@ -258,18 +254,74 @@ func TestNewCmdExtension(t *testing.T) {
 			errMsg:  "there is already an installed extension that provides the \"existing-ext\" command",
 		},
 		{
+			name: "install an already installed extension",
+			args: []string{"install", "owner/gh-existing-ext"},
+			managerStubs: func(em *extensions.ExtensionManagerMock) func(*testing.T) {
+				em.ListFunc = func() []extensions.Extension {
+					e := &Extension{path: "owner/gh-existing-ext", owner: "owner"}
+					return []extensions.Extension{e}
+				}
+				return func(t *testing.T) {
+					calls := em.ListCalls()
+					assert.Equal(t, 1, len(calls))
+				}
+			},
+			wantStderr: "! Extension owner/gh-existing-ext is already installed\n",
+		},
+		{
 			name: "install local extension",
 			args: []string{"install", "."},
 			managerStubs: func(em *extensions.ExtensionManagerMock) func(*testing.T) {
+				em.ListFunc = func() []extensions.Extension {
+					return []extensions.Extension{}
+				}
 				em.InstallLocalFunc = func(dir string) error {
 					return nil
 				}
 				return func(t *testing.T) {
 					calls := em.InstallLocalCalls()
 					assert.Equal(t, 1, len(calls))
-					assert.Equal(t, tempDir, normalizeDir(calls[0].Dir))
+					assert.Equal(t, normalizeDir(localExtensionTempDir), normalizeDir(calls[0].Dir))
 				}
 			},
+		},
+		{
+			name: "installing local extension without executable with TTY shows warning",
+			args: []string{"install", "."},
+			managerStubs: func(em *extensions.ExtensionManagerMock) func(*testing.T) {
+				em.InstallLocalFunc = func(dir string) error {
+					return &ErrExtensionExecutableNotFound{
+						Dir:  tempDir,
+						Name: "gh-test",
+					}
+				}
+				em.ListFunc = func() []extensions.Extension {
+					return []extensions.Extension{}
+				}
+				return nil
+			},
+			wantStderr: fmt.Sprintf("! an extension has been installed but there is no executable: executable file named \"%s\" in %s is required to run the extension after install. Perhaps you need to build it?\n", "gh-test", tempDir),
+			wantErr:    false,
+			isTTY:      true,
+		},
+		{
+			name: "install local extension without executable with no TTY shows no warning",
+			args: []string{"install", "."},
+			managerStubs: func(em *extensions.ExtensionManagerMock) func(*testing.T) {
+				em.InstallLocalFunc = func(dir string) error {
+					return &ErrExtensionExecutableNotFound{
+						Dir:  tempDir,
+						Name: "gh-test",
+					}
+				}
+				em.ListFunc = func() []extensions.Extension {
+					return []extensions.Extension{}
+				}
+				return nil
+			},
+			wantStderr: "",
+			wantErr:    false,
+			isTTY:      false,
 		},
 		{
 			name: "error extension not found",
@@ -323,7 +375,7 @@ func TestNewCmdExtension(t *testing.T) {
 				}
 			},
 			isTTY:      true,
-			wantStdout: "✓ Successfully upgraded extension\n",
+			wantStdout: "✓ Successfully checked extension upgrades\n",
 		},
 		{
 			name: "upgrade an extension dry run",
@@ -343,7 +395,7 @@ func TestNewCmdExtension(t *testing.T) {
 				}
 			},
 			isTTY:      true,
-			wantStdout: "✓ Would have upgraded extension\n",
+			wantStdout: "✓ Successfully checked extension upgrades\n",
 		},
 		{
 			name: "upgrade an extension notty",
@@ -376,7 +428,7 @@ func TestNewCmdExtension(t *testing.T) {
 				}
 			},
 			isTTY:      true,
-			wantStdout: "✓ Successfully upgraded extension\n",
+			wantStdout: "✓ Successfully checked extension upgrades\n",
 		},
 		{
 			name: "upgrade extension error",
@@ -411,7 +463,7 @@ func TestNewCmdExtension(t *testing.T) {
 				}
 			},
 			isTTY:      true,
-			wantStdout: "✓ Successfully upgraded extension\n",
+			wantStdout: "✓ Successfully checked extension upgrades\n",
 		},
 		{
 			name: "upgrade an extension full name",
@@ -427,7 +479,7 @@ func TestNewCmdExtension(t *testing.T) {
 				}
 			},
 			isTTY:      true,
-			wantStdout: "✓ Successfully upgraded extension\n",
+			wantStdout: "✓ Successfully checked extension upgrades\n",
 		},
 		{
 			name: "upgrade all",
@@ -443,7 +495,7 @@ func TestNewCmdExtension(t *testing.T) {
 				}
 			},
 			isTTY:      true,
-			wantStdout: "✓ Successfully upgraded extensions\n",
+			wantStdout: "✓ Successfully checked extension upgrades\n",
 		},
 		{
 			name: "upgrade all dry run",
@@ -463,7 +515,7 @@ func TestNewCmdExtension(t *testing.T) {
 				}
 			},
 			isTTY:      true,
-			wantStdout: "✓ Would have upgraded extensions\n",
+			wantStdout: "✓ Successfully checked extension upgrades\n",
 		},
 		{
 			name: "upgrade all none installed",
@@ -581,7 +633,7 @@ func TestNewCmdExtension(t *testing.T) {
 			name: "create extension interactive",
 			args: []string{"create"},
 			managerStubs: func(em *extensions.ExtensionManagerMock) func(*testing.T) {
-				em.CreateFunc = func(name string, tmplType extensions.ExtTemplateType) error {
+				em.CreateFunc = func(name string, tmplType extensions.ExtTemplateType, opts ...extensions.CreateOption) error {
 					return nil
 				}
 				return func(t *testing.T) {
@@ -605,23 +657,65 @@ func TestNewCmdExtension(t *testing.T) {
 			wantStdout: heredoc.Doc(`
 				✓ Created directory gh-test
 				✓ Initialized git repository
+				✓ Made initial commit
 				✓ Set up extension scaffolding
 
 				gh-test is ready for development!
 
 				Next Steps
 				- run 'cd gh-test; gh extension install .; gh test' to see your new extension in action
-				- commit and use 'gh repo create' to share your extension with others
+				- run 'gh repo create' to share your extension with others
 
 				For more information on writing extensions:
 				https://docs.github.com/github-cli/github-cli/creating-github-cli-extensions
 			`),
 		},
 		{
+			name: "create extension with arg, --hash-algorithm=SHA256",
+			args: []string{"create", "test", "--hash-algorithm", "SHA256"},
+			managerStubs: func(em *extensions.ExtensionManagerMock) func(*testing.T) {
+				em.CreateFunc = func(name string, tmplType extensions.ExtTemplateType, opts ...extensions.CreateOption) error {
+					return nil
+				}
+				return func(t *testing.T) {
+					calls := em.CreateCalls()
+					assert.Equal(t, 1, len(calls))
+					assert.Equal(t, "gh-test", calls[0].Name)
+					var got extensions.CreateOptions
+					for _, opt := range calls[0].Opts {
+						opt(&got)
+					}
+					assert.Equal(t, "sha256", got.HashAlgorithm)
+				}
+			},
+			isTTY: true,
+			wantStdout: heredoc.Doc(`
+				✓ Created directory gh-test
+				✓ Initialized git repository
+				✓ Made initial commit
+				✓ Set up extension scaffolding
+
+				gh-test is ready for development!
+
+				Next Steps
+				- run 'cd gh-test; gh extension install .; gh test' to see your new extension in action
+				- run 'gh repo create' to share your extension with others
+
+				For more information on writing extensions:
+				https://docs.github.com/github-cli/github-cli/creating-github-cli-extensions
+			`),
+		},
+		{
+			name:    "create extension with invalid --hash-algorithm",
+			args:    []string{"create", "test", "--hash-algorithm", "md5"},
+			wantErr: true,
+			errMsg:  "invalid argument \"md5\" for \"--hash-algorithm\" flag: valid values are {sha1|sha256}",
+		},
+		{
 			name: "create extension with arg, --precompiled=go",
 			args: []string{"create", "test", "--precompiled", "go"},
 			managerStubs: func(em *extensions.ExtensionManagerMock) func(*testing.T) {
-				em.CreateFunc = func(name string, tmplType extensions.ExtTemplateType) error {
+				em.CreateFunc = func(name string, tmplType extensions.ExtTemplateType, opts ...extensions.CreateOption) error {
 					return nil
 				}
 				return func(t *testing.T) {
@@ -634,6 +728,7 @@ func TestNewCmdExtension(t *testing.T) {
 			wantStdout: heredoc.Doc(`
 				✓ Created directory gh-test
 				✓ Initialized git repository
+				✓ Made initial commit
 				✓ Set up extension scaffolding
 				✓ Downloaded Go dependencies
 				✓ Built gh-test binary
@@ -642,8 +737,8 @@ func TestNewCmdExtension(t *testing.T) {
 
 				Next Steps
 				- run 'cd gh-test; gh extension install .; gh test' to see your new extension in action
-				- use 'go build && gh test' to see changes in your code as you develop
-				- commit and use 'gh repo create' to share your extension with others
+				- run 'go build && gh test' to see changes in your code as you develop
+				- run 'gh repo create' to share your extension with others
 
 				For more information on writing extensions:
 				https://docs.github.com/github-cli/github-cli/creating-github-cli-extensions
@@ -653,7 +748,7 @@ func TestNewCmdExtension(t *testing.T) {
 			name: "create extension with arg, --precompiled=other",
 			args: []string{"create", "test", "--precompiled", "other"},
 			managerStubs: func(em *extensions.ExtensionManagerMock) func(*testing.T) {
-				em.CreateFunc = func(name string, tmplType extensions.ExtTemplateType) error {
+				em.CreateFunc = func(name string, tmplType extensions.ExtTemplateType, opts ...extensions.CreateOption) error {
 					return nil
 				}
 				return func(t *testing.T) {
@@ -666,6 +761,7 @@ func TestNewCmdExtension(t *testing.T) {
 			wantStdout: heredoc.Doc(`
 				✓ Created directory gh-test
 				✓ Initialized git repository
+				✓ Made initial commit
 				✓ Set up extension scaffolding
 
 				gh-test is ready for development!
@@ -674,7 +770,7 @@ func TestNewCmdExtension(t *testing.T) {
 				- run 'cd gh-test; gh extension install .' to install your extension locally
 				- fill in script/build.sh with your compilation script for automated builds
 				- compile a gh-test binary locally and run 'gh test' to see changes
-				- commit and use 'gh repo create' to share your extension with others
+				- run 'gh repo create' to share your extension with others
 
 				For more information on writing extensions:
 				https://docs.github.com/github-cli/github-cli/creating-github-cli-extensions
@@ -684,7 +780,7 @@ func TestNewCmdExtension(t *testing.T) {
 			name: "create extension tty with argument",
 			args: []string{"create", "test"},
 			managerStubs: func(em *extensions.ExtensionManagerMock) func(*testing.T) {
-				em.CreateFunc = func(name string, tmplType extensions.ExtTemplateType) error {
+				em.CreateFunc = func(name string, tmplType extensions.ExtTemplateType, opts ...extensions.CreateOption) error {
 					return nil
 				}
 				return func(t *testing.T) {
@@ -697,13 +793,44 @@ func TestNewCmdExtension(t *testing.T) {
 			wantStdout: heredoc.Doc(`
 				✓ Created directory gh-test
 				✓ Initialized git repository
+				✓ Made initial commit
 				✓ Set up extension scaffolding
 
 				gh-test is ready for development!
 
 				Next Steps
 				- run 'cd gh-test; gh extension install .; gh test' to see your new extension in action
-				- commit and use 'gh repo create' to share your extension with others
+				- run 'gh repo create' to share your extension with others
+
+				For more information on writing extensions:
+				https://docs.github.com/github-cli/github-cli/creating-github-cli-extensions
+			`),
+		},
+		{
+			name: "create extension tty with argument commit fails",
+			args: []string{"create", "test"},
+			managerStubs: func(em *extensions.ExtensionManagerMock) func(*testing.T) {
+				em.CreateFunc = func(name string, tmplType extensions.ExtTemplateType, opts ...extensions.CreateOption) error {
+					return ErrInitialCommitFailed
+				}
+				return func(t *testing.T) {
+					calls := em.CreateCalls()
+					assert.Equal(t, 1, len(calls))
+					assert.Equal(t, "gh-test", calls[0].Name)
+				}
+			},
+			isTTY: true,
+			wantStdout: heredoc.Doc(`
+				✓ Created directory gh-test
+				✓ Initialized git repository
+				X Made initial commit
+				✓ Set up extension scaffolding
+
+				gh-test is ready for development!
+
+				Next Steps
+				- run 'cd gh-test; gh extension install .; gh test' to see your new extension in action
+				- run 'gh repo create' to share your extension with others
 
 				For more information on writing extensions:
 				https://docs.github.com/github-cli/github-cli/creating-github-cli-extensions
@@ -713,7 +840,7 @@ func TestNewCmdExtension(t *testing.T) {
 			name: "create extension notty",
 			args: []string{"create", "gh-test"},
 			managerStubs: func(em *extensions.ExtensionManagerMock) func(*testing.T) {
-				em.CreateFunc = func(name string, tmplType extensions.ExtTemplateType) error {
+				em.CreateFunc = func(name string, tmplType extensions.ExtTemplateType, opts ...extensions.CreateOption) error {
 					return nil
 				}
 				return func(t *testing.T) {
@@ -763,6 +890,55 @@ func TestNewCmdExtension(t *testing.T) {
 			wantErr: true,
 			errMsg:  "this command runs an interactive UI and needs to be run in a terminal",
 		},
+		{
+			name: "force install when absent",
+			args: []string{"install", "owner/gh-hello", "--force"},
+			managerStubs: func(em *extensions.ExtensionManagerMock) func(*testing.T) {
+				em.ListFunc = func() []extensions.Extension {
+					return []extensions.Extension{}
+				}
+				em.InstallFunc = func(_ ghrepo.Interface, _ string) error {
+					return nil
+				}
+				return func(t *testing.T) {
+					listCalls := em.ListCalls()
+					assert.Equal(t, 1, len(listCalls))
+					installCalls := em.InstallCalls()
+					assert.Equal(t, 1, len(installCalls))
+					assert.Equal(t, "gh-hello", installCalls[0].InterfaceMoqParam.RepoName())
+				}
+			},
+			isTTY:      true,
+			wantStdout: "✓ Installed extension owner/gh-hello\n",
+		},
+		{
+			name: "force install when present",
+			args: []string{"install", "owner/gh-hello", "--force"},
+			managerStubs: func(em *extensions.ExtensionManagerMock) func(*testing.T) {
+				em.ListFunc = func() []extensions.Extension {
+					return []extensions.Extension{
+						&Extension{path: "owner/gh-hello", owner: "owner"},
+					}
+				}
+				em.InstallFunc = func(_ ghrepo.Interface, _ string) error {
+					return nil
+				}
+				em.UpgradeFunc = func(name string, force bool) error {
+					return nil
+				}
+				return func(t *testing.T) {
+					listCalls := em.ListCalls()
+					assert.Equal(t, 1, len(listCalls))
+					installCalls := em.InstallCalls()
+					assert.Equal(t, 0, len(installCalls))
+					upgradeCalls := em.UpgradeCalls()
+					assert.Equal(t, 1, len(upgradeCalls))
+					assert.Equal(t, "hello", upgradeCalls[0].Name)
+				}
+			},
+			isTTY:      true,
+			wantStdout: "✓ Successfully checked extension upgrades\n",
+		},
 	}
 
 	for _, tt := range tests {
@@ -797,8 +973,8 @@ func TestNewCmdExtension(t *testing.T) {
 			}
 
 			f := cmdutil.Factory{
-				Config: func() (config.Config, error) {
-					return config.NewBlankConfig(), nil
+				Config: func() (gh.Config, error) {
+					return config.NewMockConfig(), nil
 				},
 				IOStreams:        ios,
 				ExtensionManager: em,
@@ -848,19 +1024,22 @@ func Test_checkValidExtension(t *testing.T) {
 		ListFunc: func() []extensions.Extension {
 			return []extensions.Extension{
 				&extensions.ExtensionMock{
-					NameFunc: func() string { return "screensaver" },
+					OwnerFunc: func() string { return "monalisa" },
+					NameFunc:  func() string { return "screensaver" },
 				},
 				&extensions.ExtensionMock{
-					NameFunc: func() string { return "triage" },
+					OwnerFunc: func() string { return "monalisa" },
+					NameFunc:  func() string { return "triage" },
 				},
 			}
 		},
 	}
 
 	type args struct {
-		rootCmd *cobra.Command
-		manager extensions.ExtensionManager
-		extName string
+		rootCmd  *cobra.Command
+		manager  extensions.ExtensionManager
+		extName  string
+		extOwner string
 	}
 	tests := []struct {
 		name      string
@@ -870,42 +1049,56 @@ func Test_checkValidExtension(t *testing.T) {
 		{
 			name: "valid extension",
 			args: args{
-				rootCmd: rootCmd,
-				manager: m,
-				extName: "gh-hello",
+				rootCmd:  rootCmd,
+				manager:  m,
+				extOwner: "monalisa",
+				extName:  "gh-hello",
 			},
 		},
 		{
 			name: "invalid extension name",
 			args: args{
-				rootCmd: rootCmd,
-				manager: m,
-				extName: "gherkins",
+				rootCmd:  rootCmd,
+				manager:  m,
+				extOwner: "monalisa",
+				extName:  "gherkins",
 			},
-			wantError: "extension repository name must start with `gh-`",
+			wantError: "extension name must start with `gh-`",
 		},
 		{
 			name: "clashes with built-in command",
 			args: args{
-				rootCmd: rootCmd,
-				manager: m,
-				extName: "gh-auth",
+				rootCmd:  rootCmd,
+				manager:  m,
+				extOwner: "monalisa",
+				extName:  "gh-auth",
 			},
-			wantError: "\"auth\" matches the name of a built-in command",
+			wantError: "\"auth\" matches the name of a built-in command or alias",
 		},
 		{
 			name: "clashes with an installed extension",
 			args: args{
-				rootCmd: rootCmd,
-				manager: m,
-				extName: "gh-triage",
+				rootCmd:  rootCmd,
+				manager:  m,
+				extOwner: "cli",
+				extName:  "gh-triage",
 			},
 			wantError: "there is already an installed extension that provides the \"triage\" command",
+		},
+		{
+			name: "clashes with same extension",
+			args: args{
+				rootCmd:  rootCmd,
+				manager:  m,
+				extOwner: "monalisa",
+				extName:  "gh-triage",
+			},
+			wantError: "alreadyInstalledError",
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := checkValidExtension(tt.args.rootCmd, tt.args.manager, tt.args.extName)
+			_, err := checkValidExtension(tt.args.rootCmd, tt.args.manager, tt.args.extName, tt.args.extOwner)
 			if tt.wantError == "" {
 				assert.NoError(t, err)
 			} else {
@@ -915,43 +1108,128 @@ func Test_checkValidExtension(t *testing.T) {
 	}
 }
 
-func searchResults() search.RepositoriesResult {
-	return search.RepositoriesResult{
-		IncompleteResults: false,
-		Items: []search.Repository{
-			{
-				FullName:    "vilmibm/gh-screensaver",
-				Name:        "gh-screensaver",
-				Description: "terminal animations",
-				Owner: search.User{
-					Login: "vilmibm",
+func Test_checkValidExtensionWithLocalExtension(t *testing.T) {
+	fakeRootCmd := &cobra.Command{}
+	fakeRootCmd.AddCommand(&cobra.Command{Use: "help"})
+	fakeRootCmd.AddCommand(&cobra.Command{Use: "auth"})
+
+	m := &extensions.ExtensionManagerMock{
+		ListFunc: func() []extensions.Extension {
+			return []extensions.Extension{
+				&extensions.ExtensionMock{
+					OwnerFunc: func() string { return "monalisa" },
+					NameFunc:  func() string { return "screensaver" },
+					PathFunc:  func() string { return "some/install/dir/gh-screensaver" },
+				},
+				&extensions.ExtensionMock{
+					OwnerFunc: func() string { return "monalisa" },
+					NameFunc:  func() string { return "triage" },
+					PathFunc:  func() string { return "some/install/dir/gh-triage" },
+				},
+			}
+		},
+	}
+
+	type args struct {
+		rootCmd *cobra.Command
+		manager extensions.ExtensionManager
+		dir     string
+	}
+	tests := []struct {
+		name      string
+		args      args
+		wantError string
+	}{
+		{
+			name: "valid extension",
+			args: args{
+				rootCmd: fakeRootCmd,
+				manager: m,
+				dir:     "some/install/dir/gh-hello",
+			},
+		},
+		{
+			name: "invalid extension name",
+			args: args{
+				rootCmd: fakeRootCmd,
+				manager: m,
+				dir:     "some/install/dir/hello",
+			},
+			wantError: "extension name must start with `gh-`",
+		},
+		{
+			name: "clashes with built-in command",
+			args: args{
+				rootCmd: fakeRootCmd,
+				manager: m,
+				dir:     "some/install/dir/gh-auth",
+			},
+			wantError: "\"auth\" matches the name of a built-in command or alias",
+		},
+		{
+			name: "clashes with an installed extension",
+			args: args{
+				rootCmd: fakeRootCmd,
+				manager: m,
+				dir:     "some/different/install/dir/gh-triage",
+			},
+			wantError: "there is already an installed extension that provides the \"triage\" command",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := checkValidExtension(tt.args.rootCmd, tt.args.manager, filepath.Base(tt.args.dir), "")
+			if tt.wantError == "" {
+				assert.NoError(t, err)
+			} else {
+				assert.EqualError(t, err, tt.wantError)
+			}
+		})
+	}
+}
+
+func searchResults(numResults int) any {
+	result := map[string]any{
+		"incomplete_results": false,
+		"total_count":        4,
+		"items": []any{
+			map[string]any{
+				"name":        "gh-screensaver",
+				"full_name":   "vilmibm/gh-screensaver",
+				"description": "terminal animations",
+				"owner": map[string]any{
+					"login": "vilmibm",
 				},
 			},
-			{
-				FullName:    "cli/gh-cool",
-				Name:        "gh-cool",
-				Description: "it's just cool ok",
-				Owner: search.User{
-					Login: "cli",
+			map[string]any{
+				"name":        "gh-cool",
+				"full_name":   "cli/gh-cool",
+				"description": "it's just cool ok",
+				"owner": map[string]any{
+					"login": "cli",
 				},
 			},
-			{
-				FullName:    "samcoe/gh-triage",
-				Name:        "gh-triage",
-				Description: "helps with triage",
-				Owner: search.User{
-					Login: "samcoe",
+			map[string]any{
+				"name":        "gh-triage",
+				"full_name":   "samcoe/gh-triage",
+				"description": "helps with triage",
+				"owner": map[string]any{
+					"login": "samcoe",
 				},
 			},
-			{
-				FullName:    "github/gh-gei",
-				Name:        "gh-gei",
-				Description: "something something enterprise",
-				Owner: search.User{
-					Login: "github",
+			map[string]any{
+				"name":        "gh-gei",
+				"full_name":   "github/gh-gei",
+				"description": "something something enterprise",
+				"owner": map[string]any{
+					"login": "github",
 				},
 			},
 		},
-		Total: 4,
 	}
+	if len(result["items"].([]any)) > numResults {
+		fewerItems := result["items"].([]any)[0:numResults]
+		result["items"] = fewerItems
+	}
+	return result
 }

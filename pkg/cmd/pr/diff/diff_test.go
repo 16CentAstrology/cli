@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/iotest"
 
+	"github.com/MakeNowJust/heredoc"
 	"github.com/cli/cli/v2/api"
 	"github.com/cli/cli/v2/internal/browser"
 	"github.com/cli/cli/v2/internal/ghrepo"
@@ -87,6 +89,26 @@ func Test_NewCmdDiff(t *testing.T) {
 			wantErr: "argument required when using the `--repo` flag",
 		},
 		{
+			name:  "exclude single pattern",
+			args:  "--exclude '*.yml'",
+			isTTY: true,
+			want: DiffOptions{
+				SelectorArg: "",
+				UseColor:    true,
+				Exclude:     []string{"*.yml"},
+			},
+		},
+		{
+			name:  "exclude multiple patterns",
+			args:  "--exclude '*.yml' --exclude Makefile",
+			isTTY: true,
+			want: DiffOptions{
+				SelectorArg: "",
+				UseColor:    true,
+				Exclude:     []string{"*.yml", "Makefile"},
+			},
+		},
+		{
 			name:    "invalid --color argument",
 			args:    "--color doublerainbow",
 			isTTY:   true,
@@ -100,6 +122,16 @@ func Test_NewCmdDiff(t *testing.T) {
 				SelectorArg: "123",
 				UseColor:    true,
 				BrowserMode: true,
+			},
+		},
+		{
+			name:  "allow escape sequences",
+			args:  "--allow-escape-sequences",
+			isTTY: true,
+			want: DiffOptions{
+				SelectorArg:          "",
+				UseColor:             true,
+				AllowEscapeSequences: true,
 			},
 		},
 	}
@@ -141,6 +173,8 @@ func Test_NewCmdDiff(t *testing.T) {
 			assert.Equal(t, tt.want.SelectorArg, opts.SelectorArg)
 			assert.Equal(t, tt.want.UseColor, opts.UseColor)
 			assert.Equal(t, tt.want.BrowserMode, opts.BrowserMode)
+			assert.Equal(t, tt.want.Exclude, opts.Exclude)
+			assert.Equal(t, tt.want.AllowEscapeSequences, opts.AllowEscapeSequences)
 		})
 	}
 }
@@ -151,9 +185,11 @@ func Test_diffRun(t *testing.T) {
 	tests := []struct {
 		name           string
 		opts           DiffOptions
+		notTTY         bool
 		wantFields     []string
 		wantStdout     string
 		wantStderr     string
+		wantErr        string
 		wantBrowsedURL string
 		httpStubs      func(*httpmock.Registry)
 	}{
@@ -171,6 +207,20 @@ func Test_diffRun(t *testing.T) {
 			},
 		},
 		{
+			name: "name only with non-matching exclude across four files",
+			opts: DiffOptions{
+				SelectorArg: "123",
+				UseColor:    false,
+				NameOnly:    true,
+				Exclude:     []string{"*.nonexistent"},
+			},
+			wantFields: []string{"number"},
+			wantStdout: "one.txt\ntwo.txt\nthree.txt\nfour.txt\n",
+			httpStubs: func(reg *httpmock.Registry) {
+				stubDiffRequest(reg, "application/vnd.github.v3.diff", joinDiffSections(testMultiFileDiffSections()...))
+			},
+		},
+		{
 			name: "with color",
 			opts: DiffOptions{
 				SelectorArg: "123",
@@ -178,7 +228,7 @@ func Test_diffRun(t *testing.T) {
 				Patch:       false,
 			},
 			wantFields: []string{"number"},
-			wantStdout: fmt.Sprintf(testDiff, "\x1b[m", "\x1b[1;38m", "\x1b[32m", "\x1b[31m"),
+			wantStdout: fmt.Sprintf(testDiff, "\x1b[m", "\x1b[1;37m", "\x1b[32m", "\x1b[31m"),
 			httpStubs: func(reg *httpmock.Registry) {
 				stubDiffRequest(reg, "application/vnd.github.v3.diff", fmt.Sprintf(testDiff, "", "", "", ""))
 			},
@@ -211,14 +261,107 @@ func Test_diffRun(t *testing.T) {
 			},
 		},
 		{
+			name: "exclude yml files",
+			opts: DiffOptions{
+				SelectorArg: "123",
+				UseColor:    false,
+				Exclude:     []string{"*.yml"},
+			},
+			wantFields: []string{"number"},
+			wantStdout: `diff --git a/Makefile b/Makefile
+index f2b4805c..3d7bd0f9 100644
+--- a/Makefile
++++ b/Makefile
+@@ -22,8 +22,8 @@ test:
+ 	go test ./...
+ .PHONY: test
+
+-site:
+-	git clone https://github.com/github/cli.github.com.git "$@"
++site: bin/gh
++	bin/gh repo clone github/cli.github.com "$@"
+
+ site-docs: site
+ 	git -C site pull
+`,
+			httpStubs: func(reg *httpmock.Registry) {
+				stubDiffRequest(reg, "application/vnd.github.v3.diff", fmt.Sprintf(testDiff, "", "", "", ""))
+			},
+		},
+		{
+			name: "name only with exclude",
+			opts: DiffOptions{
+				SelectorArg: "123",
+				UseColor:    false,
+				NameOnly:    true,
+				Exclude:     []string{"*.yml"},
+			},
+			wantFields: []string{"number"},
+			wantStdout: "Makefile\n",
+			httpStubs: func(reg *httpmock.Registry) {
+				stubDiffRequest(reg, "application/vnd.github.v3.diff", fmt.Sprintf(testDiff, "", "", "", ""))
+			},
+		},
+		{
 			name: "web mode",
 			opts: DiffOptions{
 				SelectorArg: "123",
 				BrowserMode: true,
 			},
 			wantFields:     []string{"url"},
-			wantStderr:     "Opening github.com/OWNER/REPO/pull/123/files in your browser.\n",
+			wantStderr:     "Opening https://github.com/OWNER/REPO/pull/123/files in your browser.\n",
 			wantBrowsedURL: "https://github.com/OWNER/REPO/pull/123/files",
+		},
+		{
+			name: "neutralizes escape sequences by default",
+			opts: DiffOptions{
+				SelectorArg: "123",
+				UseColor:    false,
+			},
+			wantFields: []string{"number"},
+			wantStdout: "diff --git a/f b/f\n+ hello ^[[m world\n",
+			httpStubs: func(reg *httpmock.Registry) {
+				stubDiffRequest(reg, "application/vnd.github.v3.diff", "diff --git a/f b/f\n+ hello \x1b[m world\n")
+			},
+		},
+		{
+			name: "passes escape sequences through with --allow-escape-sequences",
+			opts: DiffOptions{
+				SelectorArg:          "123",
+				UseColor:             false,
+				AllowEscapeSequences: true,
+			},
+			wantFields: []string{"number"},
+			wantStdout: "diff --git a/f b/f\n+ hello \x1b[m world\n",
+			httpStubs: func(reg *httpmock.Registry) {
+				stubDiffRequest(reg, "application/vnd.github.v3.diff", "diff --git a/f b/f\n+ hello \x1b[m world\n")
+			},
+		},
+		{
+			name: "piped diff with escape sequences is refused",
+			opts: DiffOptions{
+				SelectorArg: "123",
+				UseColor:    false,
+			},
+			notTTY:     true,
+			wantFields: []string{"number"},
+			wantErr:    "the diff contains terminal escape sequences; pass --allow-escape-sequences to output it anyway",
+			httpStubs: func(reg *httpmock.Registry) {
+				stubDiffRequest(reg, "application/vnd.github.v3.diff", "diff --git a/f b/f\n+ hello \x1b[m world\n")
+			},
+		},
+		{
+			name: "piped clean diff passes through raw",
+			opts: DiffOptions{
+				SelectorArg: "123",
+				UseColor:    false,
+			},
+			notTTY:     true,
+			wantFields: []string{"number"},
+			wantStdout: "diff --git a/f b/f\n+ hello world\n",
+			httpStubs: func(reg *httpmock.Registry) {
+				stubDiffRequest(reg, "application/vnd.github.v3.diff", "diff --git a/f b/f\n+ hello world\n")
+			},
 		},
 	}
 	for _, tt := range tests {
@@ -236,7 +379,7 @@ func Test_diffRun(t *testing.T) {
 			tt.opts.Browser = browser
 
 			ios, _, stdout, stderr := iostreams.Test()
-			ios.SetStdoutTTY(true)
+			ios.SetStdoutTTY(!tt.notTTY)
 			tt.opts.IO = ios
 
 			finder := shared.NewMockFinder("123", pr, ghrepo.New("OWNER", "REPO"))
@@ -244,7 +387,11 @@ func Test_diffRun(t *testing.T) {
 			tt.opts.Finder = finder
 
 			err := diffRun(&tt.opts)
-			assert.NoError(t, err)
+			if tt.wantErr != "" {
+				assert.EqualError(t, err, tt.wantErr)
+			} else {
+				assert.NoError(t, err)
+			}
 
 			assert.Equal(t, tt.wantStdout, stdout.String())
 			assert.Equal(t, tt.wantStderr, stderr.String())
@@ -312,7 +459,7 @@ func Test_colorDiffLines(t *testing.T) {
 				"%[4]s+foo%[2]s\n%[5]s-b%[1]sr%[2]s\n%[3]s+++ baz%[2]s\n",
 				strings.Repeat("a", 2*lineBufferSize),
 				"\x1b[m",
-				"\x1b[1;38m",
+				"\x1b[1;37m",
 				"\x1b[32m",
 				"\x1b[31m",
 			),
@@ -357,6 +504,10 @@ func Test_changedFileNames(t *testing.T) {
 			input:  fmt.Sprintf("diff --git a/baz.go b/baz.go\n--- a/baz.go\n+++ b/baz.go\n+foo\n-b%sr", strings.Repeat("a", 2*lineBufferSize)),
 			output: "baz.go\n",
 		},
+		{
+			input:  "diff --git \"a/\343\202\212\343\203\274\343\201\251\343\201\277\343\203\274.md\" \"b/\343\202\212\343\203\274\343\201\251\343\201\277\343\203\274.md\"",
+			output: "\"\343\202\212\343\203\274\343\201\251\343\201\277\343\203\274.md\"\n",
+		},
 	}
 	for _, tt := range inputs {
 		buf := bytes.Buffer{}
@@ -387,4 +538,195 @@ func stubDiffRequest(reg *httpmock.Registry, accept, diff string) {
 				Body:       io.NopCloser(strings.NewReader(diff)),
 			}, nil
 		})
+}
+
+func testMultiFileDiffSections() []string {
+	return []string{
+		heredoc.Doc(`
+			diff --git a/one.txt b/one.txt
+			--- /dev/null
+			+++ b/one.txt
+			@@ -0,0 +1 @@
+			+one
+		`),
+		heredoc.Doc(`
+			diff --git a/two.txt b/two.txt
+			--- /dev/null
+			+++ b/two.txt
+			@@ -0,0 +1 @@
+			+two
+		`),
+		heredoc.Doc(`
+			diff --git a/three.txt b/three.txt
+			--- /dev/null
+			+++ b/three.txt
+			@@ -0,0 +1 @@
+			+three
+		`),
+		heredoc.Doc(`
+			diff --git a/four.txt b/four.txt
+			--- /dev/null
+			+++ b/four.txt
+			@@ -0,0 +1 @@
+			+four
+		`),
+	}
+}
+
+func joinDiffSections(sections ...string) string {
+	joined := make([]string, len(sections))
+	for i, section := range sections {
+		joined[i] = strings.TrimSuffix(section, "\n")
+	}
+	return strings.Join(joined, "\n") + "\n"
+}
+
+func Test_filterDiff(t *testing.T) {
+	rawDiff := fmt.Sprintf(testDiff, "", "", "", "")
+	multiFileDiff := testMultiFileDiffSections()
+
+	tests := []struct {
+		name     string
+		patterns []string
+		diff     string
+		want     string
+	}{
+		{
+			name:     "exclude yml files",
+			patterns: []string{"*.yml"},
+			want: `diff --git a/Makefile b/Makefile
+index f2b4805c..3d7bd0f9 100644
+--- a/Makefile
++++ b/Makefile
+@@ -22,8 +22,8 @@ test:
+ 	go test ./...
+ .PHONY: test
+
+-site:
+-	git clone https://github.com/github/cli.github.com.git "$@"
++site: bin/gh
++	bin/gh repo clone github/cli.github.com "$@"
+
+ site-docs: site
+ 	git -C site pull
+`,
+		},
+		{
+			name:     "exclude Makefile",
+			patterns: []string{"Makefile"},
+			want: `diff --git a/.github/workflows/releases.yml b/.github/workflows/releases.yml
+index 73974448..b7fc0154 100644
+--- a/.github/workflows/releases.yml
++++ b/.github/workflows/releases.yml
+@@ -44,6 +44,11 @@ jobs:
+           token: ${{secrets.SITE_GITHUB_TOKEN}}
+       - name: Publish documentation site
+         if: "!contains(github.ref, '-')" # skip prereleases
++        env:
++          GIT_COMMITTER_NAME: cli automation
++          GIT_AUTHOR_NAME: cli automation
++          GIT_COMMITTER_EMAIL: noreply@github.com
++          GIT_AUTHOR_EMAIL: noreply@github.com
+         run: make site-publish
+       - name: Move project cards
+         if: "!contains(github.ref, '-')" # skip prereleases
+`,
+		},
+		{
+			name:     "exclude all files",
+			patterns: []string{"*.yml", "Makefile"},
+			want:     "",
+		},
+		{
+			name:     "no matches",
+			patterns: []string{"*.go"},
+			want:     rawDiff,
+		},
+		{
+			name:     "exclude first file from four-file diff",
+			patterns: []string{"one.txt"},
+			diff:     joinDiffSections(multiFileDiff...),
+			want:     joinDiffSections(multiFileDiff[1:]...),
+		},
+		{
+			name:     "exclude middle file from four-file diff",
+			patterns: []string{"three.txt"},
+			diff:     joinDiffSections(multiFileDiff...),
+			want:     joinDiffSections(multiFileDiff[:2]...) + joinDiffSections(multiFileDiff[3:]...),
+		},
+		{
+			name:     "exclude last file from four-file diff",
+			patterns: []string{"four.txt"},
+			diff:     joinDiffSections(multiFileDiff...),
+			want:     joinDiffSections(multiFileDiff[:3]...),
+		},
+		{
+			name:     "non-matching exclusion preserves four-file diff",
+			patterns: []string{"*.nonexistent"},
+			diff:     joinDiffSections(multiFileDiff...),
+			want:     joinDiffSections(multiFileDiff...),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			diff := tt.diff
+			if diff == "" {
+				diff = rawDiff
+			}
+			reader, err := filterDiff(strings.NewReader(diff), tt.patterns)
+			require.NoError(t, err)
+			got, err := io.ReadAll(reader)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, string(got))
+		})
+	}
+}
+
+func Test_matchesAny(t *testing.T) {
+	tests := []struct {
+		name     string
+		filename string
+		patterns []string
+		want     bool
+	}{
+		{
+			name:     "exact match",
+			filename: "Makefile",
+			patterns: []string{"Makefile"},
+			want:     true,
+		},
+		{
+			name:     "glob extension",
+			filename: ".github/workflows/releases.yml",
+			patterns: []string{"*.yml"},
+			want:     true,
+		},
+		{
+			name:     "no match",
+			filename: "main.go",
+			patterns: []string{"*.yml"},
+			want:     false,
+		},
+		{
+			name:     "directory glob",
+			filename: ".github/workflows/releases.yml",
+			patterns: []string{".github/*/*"},
+			want:     true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, matchesAny(tt.filename, tt.patterns))
+		})
+	}
+}
+
+func Test_sanitizedReader(t *testing.T) {
+	input := strings.NewReader("\t hello \x1B[m world! ăѣ𝔠ծề\r\n")
+	expected := "\t hello ^[[m world! ăѣ𝔠ծề\r\n"
+
+	err := iotest.TestReader(sanitizedReader(input), []byte(expected))
+	if err != nil {
+		t.Error(err)
+	}
 }

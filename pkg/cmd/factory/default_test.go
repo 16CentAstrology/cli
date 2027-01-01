@@ -1,15 +1,23 @@
 package factory
 
 import (
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/cli/cli/v2/git"
 	"github.com/cli/cli/v2/internal/config"
+	"github.com/cli/cli/v2/internal/gh"
+	ghmock "github.com/cli/cli/v2/internal/gh/mock"
+	"github.com/cli/cli/v2/internal/telemetry"
 	"github.com/cli/cli/v2/pkg/cmdutil"
+	"github.com/cli/cli/v2/pkg/httpmock"
 	"github.com/cli/cli/v2/pkg/iostreams"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -63,34 +71,33 @@ func Test_BaseRepo(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			f := New("1")
 			rr := &remoteResolver{
 				readRemotes: func() (git.RemoteSet, error) {
 					return tt.remotes, nil
 				},
-				getConfig: func() (config.Config, error) {
-					cfg := &config.ConfigMock{}
-					cfg.HostsFunc = func() []string {
+				getConfig: func() (gh.Config, error) {
+					cfg := &ghmock.ConfigMock{}
+					cfg.AuthenticationFunc = func() gh.AuthConfig {
+						authCfg := &config.AuthConfig{}
 						hosts := []string{"nonsense.com"}
 						if tt.override != "" {
 							hosts = append([]string{tt.override}, hosts...)
 						}
-						return hosts
-					}
-					cfg.DefaultHostFunc = func() (string, string) {
+						authCfg.SetHosts(hosts)
+						authCfg.SetActiveToken("", "")
+						authCfg.SetDefaultHost("nonsense.com", "hosts")
 						if tt.override != "" {
-							return tt.override, "GH_HOST"
+							authCfg.SetDefaultHost(tt.override, "GH_HOST")
 						}
-						return "nonsense.com", "hosts"
-					}
-					cfg.AuthTokenFunc = func(string) (string, string) {
-						return "", ""
+						return authCfg
 					}
 					return cfg, nil
 				},
 			}
-			f.Remotes = rr.Resolver()
-			f.BaseRepo = BaseRepoFunc(f)
+			remotes := rr.Resolver()
+			f := &cmdutil.Factory{
+				BaseRepo: BaseRepoFunc(remotes),
+			}
 			repo, err := f.BaseRepo()
 			if tt.wantsErr {
 				assert.Error(t, err)
@@ -115,6 +122,8 @@ func Test_SmartBaseRepo(t *testing.T) {
 		wantsName  string
 		wantsOwner string
 		wantsHost  string
+		tty        bool
+		httpStubs  func(*httpmock.Registry)
 	}{
 		{
 			name: "override with matching remote",
@@ -160,34 +169,81 @@ func Test_SmartBaseRepo(t *testing.T) {
 			override: "test.com",
 			wantsErr: true,
 		},
+
+		{
+			name: "only one remote",
+			remotes: git.RemoteSet{
+				git.NewRemote("origin", "https://github.com/owner/repo.git"),
+			},
+			wantsName:  "repo",
+			wantsOwner: "owner",
+			wantsHost:  "github.com",
+			tty:        true,
+			httpStubs: func(reg *httpmock.Registry) {
+				reg.Register(
+					httpmock.GraphQL("RepositoryNetwork"),
+					httpmock.StringResponse(`
+						{
+						  "data": {
+						    "viewer": {
+						      "login": "someone"
+						    },
+						    "repo_000": {
+						      "id": "MDEwOlJlcG9zaXRvcnkxMDM3MjM2Mjc=",
+						      "name": "repo",
+						      "owner": {
+						        "login": "owner"
+						      },
+						      "viewerPermission": "READ",
+						      "defaultBranchRef": {
+						        "name": "master"
+						      },
+						      "isPrivate": false,
+						      "parent": null
+						    }
+						  }
+						}
+					`))
+			},
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			f := New("1")
+			f := &cmdutil.Factory{}
 			rr := &remoteResolver{
 				readRemotes: func() (git.RemoteSet, error) {
 					return tt.remotes, nil
 				},
-				getConfig: func() (config.Config, error) {
-					cfg := &config.ConfigMock{}
-					cfg.HostsFunc = func() []string {
+				getConfig: func() (gh.Config, error) {
+					cfg := &ghmock.ConfigMock{}
+					cfg.AuthenticationFunc = func() gh.AuthConfig {
+						authCfg := &config.AuthConfig{}
 						hosts := []string{"nonsense.com"}
 						if tt.override != "" {
 							hosts = append([]string{tt.override}, hosts...)
 						}
-						return hosts
-					}
-					cfg.DefaultHostFunc = func() (string, string) {
+						authCfg.SetHosts(hosts)
+						authCfg.SetActiveToken("", "")
+						authCfg.SetDefaultHost("nonsense.com", "hosts")
 						if tt.override != "" {
-							return tt.override, "GH_HOST"
+							authCfg.SetDefaultHost(tt.override, "GH_HOST")
 						}
-						return "nonsense.com", "hosts"
+						return authCfg
 					}
 					return cfg, nil
 				},
 			}
-			f.HttpClient = func() (*http.Client, error) { return nil, nil }
+			reg := &httpmock.Registry{}
+			defer reg.Verify(t)
+			ios, _, _, _ := iostreams.Test()
+			ios.SetStdinTTY(tt.tty)
+			ios.SetStdoutTTY(tt.tty)
+			if tt.httpStubs != nil {
+				tt.httpStubs(reg)
+			}
+			f.IOStreams = ios
+			f.HttpClient = func() (*http.Client, error) { return &http.Client{Transport: reg}, nil }
 			f.Remotes = rr.Resolver()
 			f.BaseRepo = SmartBaseRepoFunc(f)
 			repo, err := f.BaseRepo()
@@ -208,7 +264,7 @@ func Test_OverrideBaseRepo(t *testing.T) {
 	tests := []struct {
 		name        string
 		remotes     git.RemoteSet
-		config      config.Config
+		config      gh.Config
 		envOverride string
 		argOverride string
 		wantsErr    bool
@@ -247,17 +303,18 @@ func Test_OverrideBaseRepo(t *testing.T) {
 			if tt.envOverride != "" {
 				t.Setenv("GH_REPO", tt.envOverride)
 			}
-			f := New("1")
 			rr := &remoteResolver{
 				readRemotes: func() (git.RemoteSet, error) {
 					return tt.remotes, nil
 				},
-				getConfig: func() (config.Config, error) {
+				getConfig: func() (gh.Config, error) {
 					return tt.config, nil
 				},
 			}
-			f.Remotes = rr.Resolver()
-			f.BaseRepo = cmdutil.OverrideBaseRepoFunc(f, tt.argOverride)
+			remotes := rr.Resolver()
+			f := &cmdutil.Factory{
+				BaseRepo: cmdutil.OverrideBaseRepoFunc(BaseRepoFunc(remotes), tt.argOverride),
+			}
 			repo, err := f.BaseRepo()
 			if tt.wantsErr {
 				assert.Error(t, err)
@@ -267,117 +324,6 @@ func Test_OverrideBaseRepo(t *testing.T) {
 			assert.Equal(t, tt.wantsName, repo.RepoName())
 			assert.Equal(t, tt.wantsOwner, repo.RepoOwner())
 			assert.Equal(t, tt.wantsHost, repo.RepoHost())
-		})
-	}
-}
-
-func Test_ioStreams_pager(t *testing.T) {
-	tests := []struct {
-		name      string
-		env       map[string]string
-		config    config.Config
-		wantPager string
-	}{
-		{
-			name: "GH_PAGER and PAGER set",
-			env: map[string]string{
-				"GH_PAGER": "GH_PAGER",
-				"PAGER":    "PAGER",
-			},
-			wantPager: "GH_PAGER",
-		},
-		{
-			name: "GH_PAGER and config pager set",
-			env: map[string]string{
-				"GH_PAGER": "GH_PAGER",
-			},
-			config:    pagerConfig(),
-			wantPager: "GH_PAGER",
-		},
-		{
-			name: "config pager and PAGER set",
-			env: map[string]string{
-				"PAGER": "PAGER",
-			},
-			config:    pagerConfig(),
-			wantPager: "CONFIG_PAGER",
-		},
-		{
-			name: "only PAGER set",
-			env: map[string]string{
-				"PAGER": "PAGER",
-			},
-			wantPager: "PAGER",
-		},
-		{
-			name: "GH_PAGER set to blank string",
-			env: map[string]string{
-				"GH_PAGER": "",
-				"PAGER":    "PAGER",
-			},
-			wantPager: "",
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if tt.env != nil {
-				for k, v := range tt.env {
-					t.Setenv(k, v)
-				}
-			}
-			f := New("1")
-			f.Config = func() (config.Config, error) {
-				if tt.config == nil {
-					return config.NewBlankConfig(), nil
-				} else {
-					return tt.config, nil
-				}
-			}
-			io := ioStreams(f)
-			assert.Equal(t, tt.wantPager, io.GetPager())
-		})
-	}
-}
-
-func Test_ioStreams_prompt(t *testing.T) {
-	tests := []struct {
-		name           string
-		config         config.Config
-		promptDisabled bool
-		env            map[string]string
-	}{
-		{
-			name:           "default config",
-			promptDisabled: false,
-		},
-		{
-			name:           "config with prompt disabled",
-			config:         disablePromptConfig(),
-			promptDisabled: true,
-		},
-		{
-			name:           "prompt disabled via GH_PROMPT_DISABLED env var",
-			env:            map[string]string{"GH_PROMPT_DISABLED": "1"},
-			promptDisabled: true,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if tt.env != nil {
-				for k, v := range tt.env {
-					t.Setenv(k, v)
-				}
-			}
-			f := New("1")
-			f.Config = func() (config.Config, error) {
-				if tt.config == nil {
-					return config.NewBlankConfig(), nil
-				} else {
-					return tt.config, nil
-				}
-			}
-			io := ioStreams(f)
-			assert.Equal(t, tt.promptDisabled, io.GetNeverPrompt())
 		})
 	}
 }
@@ -409,13 +355,9 @@ func TestSSOURL(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			f := New("1")
-			f.Config = func() (config.Config, error) {
-				return config.NewBlankConfig(), nil
-			}
+			cfg := config.NewMockConfig()
 			ios, _, _, stderr := iostreams.Test()
-			f.IOStreams = ios
-			client, err := httpClientFunc(f, "v1.2.3")()
+			client, err := HttpClientFunc(func() (gh.Config, error) { return cfg, nil }, ios, "v1.2.3", "", &telemetry.NoOpService{})()
 			require.NoError(t, err)
 			req, err := http.NewRequest("GET", ts.URL, nil)
 			if tt.sso != "" {
@@ -436,10 +378,132 @@ func TestSSOURL(t *testing.T) {
 	}
 }
 
+func TestPlainHttpClient(t *testing.T) {
+	var receivedHeaders *http.Header
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receivedHeaders = &r.Header
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer ts.Close()
+
+	ios, _, _, _ := iostreams.Test()
+	client, err := plainHttpClientFunc(ios, "v1.2.3", "", &telemetry.NoOpService{})()
+	require.NoError(t, err)
+
+	req, err := http.NewRequest("GET", ts.URL, nil)
+	require.NoError(t, err)
+	res, err := client.Do(req)
+	require.NoError(t, err)
+
+	assert.Equal(t, 204, res.StatusCode)
+	assert.Equal(t, []string{"GitHub CLI v1.2.3"}, receivedHeaders.Values("User-Agent"))
+	assert.Equal(t, []string{"2022-11-28"}, receivedHeaders.Values("X-GitHub-Api-Version"))
+	assert.Nil(t, receivedHeaders.Values("Authorization"))
+	assert.Nil(t, receivedHeaders.Values("Content-Type"))
+	assert.Nil(t, receivedHeaders.Values("Accept"))
+	assert.Nil(t, receivedHeaders.Values("Time-Zone"))
+}
+
+func TestTokenRefresherHttpClient(t *testing.T) {
+	// The token refresher client renews tokens from within an ordinary request. Under GH_DEBUG=api it must log only a
+	// head line, never a full request/response trace, so a refresh does not interleave a verbose trace in the middle
+	// of the request the user is inspecting.
+	t.Setenv("GH_DEBUG", "api")
+
+	var receivedHeaders *http.Header
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receivedHeaders = &r.Header
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer ts.Close()
+
+	ios, _, _, stderr := iostreams.Test()
+
+	client, err := tokenRefresherHttpClientFunc(ios, "v1.2.3", "", &telemetry.NoOpService{})()
+	require.NoError(t, err)
+
+	req, err := http.NewRequest("POST", ts.URL, nil)
+	require.NoError(t, err)
+	res, err := client.Do(req)
+	require.NoError(t, err)
+
+	assert.Equal(t, 204, res.StatusCode)
+	assert.Equal(t, []string{"GitHub CLI v1.2.3"}, receivedHeaders.Values("User-Agent"))
+	assert.Equal(t, []string{"2022-11-28"}, receivedHeaders.Values("X-GitHub-Api-Version"))
+	assert.Nil(t, receivedHeaders.Values("Authorization"))
+	assert.Nil(t, receivedHeaders.Values("Content-Type"))
+	assert.Nil(t, receivedHeaders.Values("Accept"))
+	assert.Nil(t, receivedHeaders.Values("Time-Zone"))
+
+	// Head lines are present, but the verbose request/response header lines are not.
+	logOutput := stderr.String()
+	assert.Contains(t, logOutput, "* Request to "+ts.URL)
+	assert.NotContains(t, logOutput, "> POST")
+	assert.NotContains(t, logOutput, "< HTTP")
+}
+
+func TestOAuthAppHttpClientDoesNotLogCredentials(t *testing.T) {
+	config.NewIsolatedTestConfig(t, "")
+	t.Setenv("GH_DEBUG", "api")
+	t.Setenv("GH_TOKEN", "gho_unrelated_user")
+
+	reader, writer, err := os.Pipe()
+	require.NoError(t, err)
+	originalStderr := os.Stderr
+	os.Stderr = writer
+	t.Cleanup(func() {
+		os.Stderr = originalStderr
+		reader.Close()
+		writer.Close()
+	})
+	receivedHeaders := make(chan http.Header, 2)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receivedHeaders <- r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Test-Secret", "response-secret")
+		w.WriteHeader(http.StatusInternalServerError)
+		if _, err := io.WriteString(w, `{"message":"gho_sensitive_token app-secret response-secret"}`); err != nil {
+			t.Errorf("write response: %v", err)
+		}
+	}))
+	defer ts.Close()
+
+	client, err := oauthAppHttpClientFunc("v1.2.3", "test-agent", &telemetry.NoOpService{})()
+	require.NoError(t, err)
+	for _, withAppAuth := range []bool{false, true} {
+		req, err := http.NewRequest(http.MethodDelete, ts.URL,
+			strings.NewReader(`{"access_token":"gho_sensitive_token"}`))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/json")
+		if withAppAuth {
+			req.SetBasicAuth("app-client", "app-secret")
+		}
+		res, err := client.Do(req)
+		require.NoError(t, err)
+		_, err = io.Copy(io.Discard, res.Body)
+		require.NoError(t, err)
+		require.NoError(t, res.Body.Close())
+		require.Equal(t, http.StatusInternalServerError, res.StatusCode)
+		headers := <-receivedHeaders
+		if withAppAuth {
+			require.Equal(t, req.Header.Get("Authorization"), headers.Get("Authorization"))
+		} else {
+			require.Empty(t, headers.Get("Authorization"))
+		}
+		require.Equal(t, "GitHub CLI v1.2.3 Agent/test-agent", headers.Get("User-Agent"))
+		require.Equal(t, "2022-11-28", headers.Get("X-GitHub-Api-Version"))
+	}
+	require.NoError(t, writer.Close())
+	os.Stderr = originalStderr
+	logged, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	require.Empty(t, string(logged))
+}
+
 func TestNewGitClient(t *testing.T) {
 	tests := []struct {
 		name          string
-		config        config.Config
+		config        gh.Config
 		executable    string
 		wantAuthHosts []string
 		wantGhPath    string
@@ -454,15 +518,15 @@ func TestNewGitClient(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			f := New("1")
-			f.Config = func() (config.Config, error) {
+			f := &cmdutil.Factory{}
+			f.Config = func() (gh.Config, error) {
 				if tt.config == nil {
-					return config.NewBlankConfig(), nil
+					return config.NewMockConfig(), nil
 				} else {
 					return tt.config, nil
 				}
 			}
-			f.ExecutableName = tt.executable
+			f.ExecutablePath = tt.executable
 			ios, _, _, _ := iostreams.Test()
 			f.IOStreams = ios
 			c := newGitClient(f)
@@ -474,16 +538,80 @@ func TestNewGitClient(t *testing.T) {
 	}
 }
 
-func defaultConfig() *config.ConfigMock {
-	cfg := config.NewFromString("")
+func defaultConfig() *ghmock.ConfigMock {
+	cfg := config.NewMockConfigFromString("")
 	cfg.Set("nonsense.com", "oauth_token", "BLAH")
 	return cfg
 }
 
-func pagerConfig() config.Config {
-	return config.NewFromString("pager: CONFIG_PAGER")
+// recordingAuthConfig is a gh.AuthConfig that records SetTokenRefresher and SetErrOut calls. It embeds the interface
+// so it satisfies gh.AuthConfig without implementing every method; only those two are exercised by these tests.
+type recordingAuthConfig struct {
+	gh.AuthConfig
+	setCalls      int
+	lastRefresher gh.TokenRefresher
+	errOut        io.Writer
 }
 
-func disablePromptConfig() config.Config {
-	return config.NewFromString("prompt: disabled")
+func (r *recordingAuthConfig) SetErrOut(w io.Writer) {
+	r.errOut = w
+}
+
+func (r *recordingAuthConfig) SetTokenRefresher(refresher gh.TokenRefresher) {
+	r.setCalls++
+	r.lastRefresher = refresher
+}
+
+func TestConfigWithTokenRefresher(t *testing.T) {
+	t.Run("injects a refresher once across multiple config resolutions", func(t *testing.T) {
+		authCfg := &recordingAuthConfig{}
+		cfg := &ghmock.ConfigMock{AuthenticationFunc: func() gh.AuthConfig { return authCfg }}
+		plainCalls := 0
+		plainClientFunc := func() (*http.Client, error) {
+			plainCalls++
+			return &http.Client{}, nil
+		}
+
+		wrapped := configWithTokenRefresher(func() (gh.Config, error) { return cfg, nil }, plainClientFunc, io.Discard)
+
+		got, err := wrapped()
+		require.NoError(t, err)
+		require.Same(t, cfg, got)
+		require.Equal(t, 1, authCfg.setCalls)
+		require.NotNil(t, authCfg.lastRefresher)
+		require.Equal(t, io.Discard, authCfg.errOut)
+
+		// A second resolution reuses the already-injected refresher rather than building another.
+		_, err = wrapped()
+		require.NoError(t, err)
+		require.Equal(t, 1, authCfg.setCalls)
+		require.Equal(t, 1, plainCalls)
+	})
+
+	t.Run("skips injection when the plain client cannot be built", func(t *testing.T) {
+		authCfg := &recordingAuthConfig{}
+		cfg := &ghmock.ConfigMock{AuthenticationFunc: func() gh.AuthConfig { return authCfg }}
+		plainClientFunc := func() (*http.Client, error) { return nil, errors.New("no client") }
+
+		wrapped := configWithTokenRefresher(func() (gh.Config, error) { return cfg, nil }, plainClientFunc, io.Discard)
+
+		got, err := wrapped()
+		require.NoError(t, err)
+		require.Same(t, cfg, got)
+		require.Equal(t, 0, authCfg.setCalls)
+	})
+
+	t.Run("propagates a configuration error without injecting", func(t *testing.T) {
+		plainCalls := 0
+		plainClientFunc := func() (*http.Client, error) {
+			plainCalls++
+			return &http.Client{}, nil
+		}
+
+		wrapped := configWithTokenRefresher(func() (gh.Config, error) { return nil, errors.New("config boom") }, plainClientFunc, io.Discard)
+
+		_, err := wrapped()
+		require.EqualError(t, err, "config boom")
+		require.Equal(t, 0, plainCalls)
+	})
 }

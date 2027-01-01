@@ -48,10 +48,26 @@ func TestNewCmdBrowse(t *testing.T) {
 			wantsErr: false,
 		},
 		{
+			name: "releases flag",
+			cli:  "--releases",
+			wants: BrowseOptions{
+				ReleasesFlag: true,
+			},
+			wantsErr: false,
+		},
+		{
 			name: "wiki flag",
 			cli:  "--wiki",
 			wants: BrowseOptions{
 				WikiFlag: true,
+			},
+			wantsErr: false,
+		},
+		{
+			name: "actions flag",
+			cli:  "--actions",
+			wants: BrowseOptions{
+				ActionsFlag: true,
 			},
 			wantsErr: false,
 		},
@@ -95,6 +111,15 @@ func TestNewCmdBrowse(t *testing.T) {
 			wantsErr: true,
 		},
 		{
+			name: "combination: actions wiki",
+			cli:  "--actions --wiki",
+			wants: BrowseOptions{
+				ActionsFlag: true,
+				WikiFlag:    true,
+			},
+			wantsErr: true,
+		},
+		{
 			name: "passed argument",
 			cli:  "main.go",
 			wants: BrowseOptions{
@@ -108,10 +133,100 @@ func TestNewCmdBrowse(t *testing.T) {
 			wantsErr: true,
 		},
 		{
-			name: "last commit flag",
-			cli:  "-c",
+			name:     "passed argument and projects flag",
+			cli:      "main.go --projects",
+			wantsErr: true,
+		},
+		{
+			name:     "passed argument and releases flag",
+			cli:      "main.go --releases",
+			wantsErr: true,
+		},
+		{
+			name:     "passed argument and settings flag",
+			cli:      "main.go --settings",
+			wantsErr: true,
+		},
+		{
+			name:     "passed argument and wiki flag",
+			cli:      "main.go --wiki",
+			wantsErr: true,
+		},
+		{
+			name:     "passed argument and actions flag",
+			cli:      "main.go --actions",
+			wantsErr: true,
+		},
+		{
+			name: "empty commit flag",
+			cli:  "--commit",
 			wants: BrowseOptions{
-				CommitFlag: true,
+				Commit: emptyCommitFlag,
+			},
+			wantsErr: false,
+		},
+		{
+			name: "commit flag with a hash",
+			cli:  "--commit=12a4",
+			wants: BrowseOptions{
+				Commit: "12a4",
+			},
+			wantsErr: false,
+		},
+		{
+			name: "commit flag with a hash and a file selector",
+			cli:  "main.go --commit=12a4",
+			wants: BrowseOptions{
+				Commit:      "12a4",
+				SelectorArg: "main.go",
+			},
+			wantsErr: false,
+		},
+		{
+			name:     "passed both branch and commit flags",
+			cli:      "main.go --branch main --commit=12a4",
+			wantsErr: true,
+		},
+		{
+			name:     "passed both number arg and branch flag",
+			cli:      "1 --branch trunk",
+			wantsErr: true,
+		},
+		{
+			name:     "passed both number arg and commit flag",
+			cli:      "1 --commit=12a4",
+			wantsErr: true,
+		},
+		{
+			name:     "passed both commit SHA arg and branch flag",
+			cli:      "de07febc26e19000f8c9e821207f3bc34a3c8038 --branch trunk",
+			wantsErr: true,
+		},
+		{
+			name:     "passed both commit SHA arg and commit flag",
+			cli:      "de07febc26e19000f8c9e821207f3bc34a3c8038 --commit=12a4",
+			wantsErr: true,
+		},
+		{
+			name: "blame flag",
+			cli:  "main.go --blame",
+			wants: BrowseOptions{
+				BlameFlag:   true,
+				SelectorArg: "main.go",
+			},
+			wantsErr: false,
+		},
+		{
+			name:     "blame flag without file argument",
+			cli:      "--blame",
+			wantsErr: true,
+		},
+		{
+			name: "blame flag with line number",
+			cli:  "main.go:312 --blame",
+			wants: BrowseOptions{
+				BlameFlag:   true,
+				SelectorArg: "main.go:312",
 			},
 			wantsErr: false,
 		},
@@ -141,10 +256,13 @@ func TestNewCmdBrowse(t *testing.T) {
 			assert.Equal(t, tt.wants.Branch, opts.Branch)
 			assert.Equal(t, tt.wants.SelectorArg, opts.SelectorArg)
 			assert.Equal(t, tt.wants.ProjectsFlag, opts.ProjectsFlag)
+			assert.Equal(t, tt.wants.ReleasesFlag, opts.ReleasesFlag)
 			assert.Equal(t, tt.wants.WikiFlag, opts.WikiFlag)
 			assert.Equal(t, tt.wants.NoBrowserFlag, opts.NoBrowserFlag)
 			assert.Equal(t, tt.wants.SettingsFlag, opts.SettingsFlag)
-			assert.Equal(t, tt.wants.CommitFlag, opts.CommitFlag)
+			assert.Equal(t, tt.wants.ActionsFlag, opts.ActionsFlag)
+			assert.Equal(t, tt.wants.Commit, opts.Commit)
+			assert.Equal(t, tt.wants.BlameFlag, opts.BlameFlag)
 		})
 	}
 }
@@ -161,6 +279,7 @@ func Test_runBrowse(t *testing.T) {
 	tests := []struct {
 		name          string
 		opts          BrowseOptions
+		httpStub      func(*httpmock.Registry)
 		baseRepo      ghrepo.Interface
 		defaultBranch string
 		expectedURL   string
@@ -191,12 +310,28 @@ func Test_runBrowse(t *testing.T) {
 			expectedURL: "https://github.com/ttran112/7ate9/projects",
 		},
 		{
+			name: "releases flag",
+			opts: BrowseOptions{
+				ReleasesFlag: true,
+			},
+			baseRepo:    ghrepo.New("ttran112", "7ate9"),
+			expectedURL: "https://github.com/ttran112/7ate9/releases",
+		},
+		{
 			name: "wiki flag",
 			opts: BrowseOptions{
 				WikiFlag: true,
 			},
 			baseRepo:    ghrepo.New("ravocean", "ThreatLevelMidnight"),
 			expectedURL: "https://github.com/ravocean/ThreatLevelMidnight/wiki",
+		},
+		{
+			name: "actions flag",
+			opts: BrowseOptions{
+				ActionsFlag: true,
+			},
+			baseRepo:    ghrepo.New("ravocean", "ThreatLevelMidnight"),
+			expectedURL: "https://github.com/ravocean/ThreatLevelMidnight/actions",
 		},
 		{
 			name:          "file argument",
@@ -290,7 +425,7 @@ func Test_runBrowse(t *testing.T) {
 			opts: BrowseOptions{
 				SelectorArg: "chocolate-pecan-pie.txt",
 			},
-			baseRepo:      ghrepo.New("andrewhsu", "recipies"),
+			baseRepo:      ghrepo.New("andrewhsu", "recipes"),
 			defaultBranch: "",
 			wantsErr:      true,
 		},
@@ -334,7 +469,7 @@ func Test_runBrowse(t *testing.T) {
 			},
 			baseRepo:    ghrepo.New("ken", "grc"),
 			wantsErr:    false,
-			expectedURL: "https://github.com/ken/grc/issues/217",
+			expectedURL: "https://github.com/ken/grc/tree/trunk/217",
 		},
 		{
 			name: "opening branch file with line number",
@@ -353,6 +488,12 @@ func Test_runBrowse(t *testing.T) {
 				SelectorArg:   "init.rb:6",
 				NoBrowserFlag: true,
 			},
+			httpStub: func(r *httpmock.Registry) {
+				r.Register(
+					httpmock.REST("HEAD", "repos/mislav/will_paginate"),
+					httpmock.StringResponse("{}"),
+				)
+			},
 			baseRepo:    ghrepo.New("mislav", "will_paginate"),
 			wantsErr:    false,
 			expectedURL: "https://github.com/mislav/will_paginate/blob/3-0-stable/init.rb?plain=1#L6",
@@ -360,8 +501,8 @@ func Test_runBrowse(t *testing.T) {
 		{
 			name: "open last commit",
 			opts: BrowseOptions{
-				CommitFlag: true,
-				GitClient:  &testGitClient{},
+				Commit:    emptyCommitFlag,
+				GitClient: &testGitClient{},
 			},
 			baseRepo:    ghrepo.New("vilmibm", "gh-user-status"),
 			wantsErr:    false,
@@ -370,13 +511,34 @@ func Test_runBrowse(t *testing.T) {
 		{
 			name: "open last commit with a file",
 			opts: BrowseOptions{
-				CommitFlag:  true,
+				Commit:      emptyCommitFlag,
 				SelectorArg: "main.go",
 				GitClient:   &testGitClient{},
 			},
 			baseRepo:    ghrepo.New("vilmibm", "gh-user-status"),
 			wantsErr:    false,
 			expectedURL: "https://github.com/vilmibm/gh-user-status/tree/6f1a2405cace1633d89a79c74c65f22fe78f9659/main.go",
+		},
+		{
+			name: "open number only commit hash",
+			opts: BrowseOptions{
+				Commit:    "1234567890",
+				GitClient: &testGitClient{},
+			},
+			baseRepo:    ghrepo.New("yanskun", "ILoveGitHub"),
+			wantsErr:    false,
+			expectedURL: "https://github.com/yanskun/ILoveGitHub/tree/1234567890",
+		},
+		{
+			name: "open file with the repository state at a commit hash",
+			opts: BrowseOptions{
+				Commit:      "12a4",
+				SelectorArg: "main.go",
+				GitClient:   &testGitClient{},
+			},
+			baseRepo:    ghrepo.New("yanskun", "ILoveGitHub"),
+			wantsErr:    false,
+			expectedURL: "https://github.com/yanskun/ILoveGitHub/tree/12a4/main.go",
 		},
 		{
 			name: "relative path from browse_test.go",
@@ -402,6 +564,20 @@ func Test_runBrowse(t *testing.T) {
 			baseRepo:      ghrepo.New("bchadwic", "gh-graph"),
 			defaultBranch: "trunk",
 			expectedURL:   "https://github.com/bchadwic/gh-graph/tree/trunk/pkg/cmd/pr",
+			wantsErr:      false,
+		},
+		{
+			name: "does not use relative path when has repo override",
+			opts: BrowseOptions{
+				SelectorArg:     "README.md",
+				HasRepoOverride: true,
+				PathFromRepoRoot: func() string {
+					return "pkg/cmd/browse/"
+				},
+			},
+			baseRepo:      ghrepo.New("bchadwic", "gh-graph"),
+			defaultBranch: "trunk",
+			expectedURL:   "https://github.com/bchadwic/gh-graph/tree/trunk/README.md",
 			wantsErr:      false,
 		},
 		{
@@ -443,6 +619,61 @@ func Test_runBrowse(t *testing.T) {
 			expectedURL: "https://github.com/bchadwic/test/tree/trunk/77507cd94ccafcf568f8560cfecde965fcfa63e7.txt",
 			wantsErr:    false,
 		},
+		{
+			name: "file with blame flag",
+			opts: BrowseOptions{
+				SelectorArg: "path/to/file.txt",
+				BlameFlag:   true,
+			},
+			baseRepo:      ghrepo.New("owner", "repo"),
+			defaultBranch: "main",
+			expectedURL:   "https://github.com/owner/repo/blame/main/path/to/file.txt",
+			wantsErr:      false,
+		},
+		{
+			name: "file with blame flag and line number",
+			opts: BrowseOptions{
+				SelectorArg: "path/to/file.txt:42",
+				BlameFlag:   true,
+			},
+			baseRepo:      ghrepo.New("owner", "repo"),
+			defaultBranch: "main",
+			expectedURL:   "https://github.com/owner/repo/blame/main/path/to/file.txt#L42",
+			wantsErr:      false,
+		},
+		{
+			name: "file with blame flag and line range",
+			opts: BrowseOptions{
+				SelectorArg: "path/to/file.txt:10-20",
+				BlameFlag:   true,
+			},
+			baseRepo:      ghrepo.New("owner", "repo"),
+			defaultBranch: "main",
+			expectedURL:   "https://github.com/owner/repo/blame/main/path/to/file.txt#L10-L20",
+			wantsErr:      false,
+		},
+		{
+			name: "file with blame flag and branch",
+			opts: BrowseOptions{
+				SelectorArg: "main.go:100",
+				BlameFlag:   true,
+				Branch:      "feature-branch",
+			},
+			baseRepo:    ghrepo.New("owner", "repo"),
+			expectedURL: "https://github.com/owner/repo/blame/feature-branch/main.go#L100",
+			wantsErr:    false,
+		},
+		{
+			name: "file with blame flag and commit",
+			opts: BrowseOptions{
+				SelectorArg: "src/app.js:50",
+				BlameFlag:   true,
+				Commit:      "abc123",
+			},
+			baseRepo:    ghrepo.New("owner", "repo"),
+			expectedURL: "https://github.com/owner/repo/blame/abc123/src/app.js#L50",
+			wantsErr:    false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -454,6 +685,10 @@ func Test_runBrowse(t *testing.T) {
 			defer reg.Verify(t)
 			if tt.defaultBranch != "" {
 				reg.StubRepoInfoResponse(tt.baseRepo.RepoOwner(), tt.baseRepo.RepoName(), tt.defaultBranch)
+			}
+
+			if tt.httpStub != nil {
+				tt.httpStub(&reg)
 			}
 
 			opts := tt.opts
@@ -571,7 +806,7 @@ func Test_parsePathFromFileArg(t *testing.T) {
 		{
 			name:         "go to root of repository",
 			currentDir:   "pkg/cmd/browse/",
-			fileArg:      filepath.Join("../../../"),
+			fileArg:      filepath.FromSlash("../../../"),
 			expectedPath: "",
 		},
 		{
